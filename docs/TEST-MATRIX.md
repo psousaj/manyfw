@@ -1730,19 +1730,11 @@ route never covers the harness's address. A `dnat` target or a destination
 network in the prefix, an encapsulated default route, `seg6` and MPLS
 encapsulation, and a boot with such a route are not exercised.
 
-`boot_restore_after_reboot` requires a `healthy` status after the reboot. One
-exception, in a Docker guest: `docker0` has another ifindex than when the plan
-was made, and the only item not good is `docker_publications: drifted`, naming
-`docker0` and both indexes, with a FORWARD default deny. The scenario then also
-requires real probes (a new SSH connection accepted, another client dropped)
-and that a new plan, Apply and confirm return `status` to `healthy`, and records
-which branch ran. The Ubuntu Docker shards do not observe this limit, for want
-of an assertion, not of the condition:
-`docker_forward_default_after_reboot` reads no `status` after its reboot, the
-`docker_source_*` policies have no FORWARD default, and those shards do not run
-`boot_restore_after_reboot`. `boot_ordering_no_cycle` on `debian` asserts
-`healthy` under a FORWARD default and passed: its plan is made on a boot that
-already gave `docker0` the index every later boot gives it.
+`boot_restore_after_reboot` requires a `healthy` status after the reboot, in a
+Docker guest too: Docker's bridges are exempted by name form, so a `docker0`
+that the reboot renumbered is no drift. Runs up to 52795346907 accepted a
+`degraded` status for that one item; the scenario with the exception removed
+has not run in KVM.
 
 `debian_kernel_and_nft_versions` also fails unless the IPv6 default route
 carries a nexthop ID (`nhid`), so the shard keeps covering that host shape. The
@@ -1867,7 +1859,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51796052408](#run-51796052408-3921427-passed): every listed shard's record is `Passed`, with `ssh_access` in the `debian` branch |
+| `boot_restore_after_reboot` | boot, debian, openrc | Not run yet | [run 51796052408](#run-51796052408-3921427-passed) passed the earlier form, which accepted a `degraded` status for a renumbered `docker0`; the scenario now requires `healthy` |
 | `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1877,7 +1869,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_kernel_and_nft_versions` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `docker_published_intent_without_reapply` | docker, docker-nft | Not run yet | none: written with `host:published` and `docker:*`; one Apply and confirm (naming the public ports 80, 81 and 443), then a proxy on 80 and 443 that answers every source over IPv4 and IPv6, moves to another network, stays in sync beside an internal network and survives the reboot, new default-named dual-stack networks and services on new ports, a removed and recreated network, a Docker restart, a reboot and host programs on freed ports, with `status` healthy and `forward-check` in_sync and no further ManyFW command |
+| `docker_published_intent_without_reapply` | docker, docker-nft | Not run yet | none: written with `host:published` and `docker:*`; one Apply and confirm (naming the public ports 80, 81 and 443), a TCP and a UDP service for the allowed source only over IPv4 and IPv6, a container refused a host port no rule names, a proxy on 80 and 443 that answers every source and moves to another network, an internal network without egress, a paused and resumed container, new default-named dual-stack networks and services on new ports, a removed and recreated network, a Docker restart, a reboot, a foreign translation and a bridge that is not Docker's reported as drift and then removed, and host programs on freed ports over IPv4 and IPv6; `forward-check` in_sync, `status` healthy and the confirmed transaction unchanged, with no further ManyFW command |
 | `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_daemon_stop` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_dualstack_refilled_after_reboot` | docker | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |

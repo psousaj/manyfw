@@ -2089,88 +2089,43 @@ DOCKER0_DRIFT = {
 
 
 class RebootStatusTests(unittest.TestCase):
-    """`boot_restore_after_reboot`: healthy, or only the documented docker0 limit."""
+    """`boot_restore_after_reboot`: healthy, whatever index the reboot gave docker0."""
 
-    def reboot(self, report, manager="docker", ifindexes=("3", "5"), probe="print-timeout",
-               remedy="healthy"):
+    def reboot(self, report, ifindexes=("3", "5"), manager="docker"):
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
             (base / "report").write_text(json.dumps(report))
             (base / "boot").write_text(json.dumps(
                 {"status": "restored", "transaction_id": "mfw-e655f421f7974912fe8161ec"}))
             (base / "indexes").write_text("\n".join(ifindexes) + "\n")
-            client = {"print-timeout": "echo timed out; return 1", "answers": "return 0",
-                      "unreachable": "echo No route to host; return 1"}[probe]
             functions = "\n".join(
                 shell_function(KVM / "lib" / "vps-boot.sh", name)
-                for name in ("docker_guest", "expect_only_renumbered_docker0",
-                             "scenario_boot_restore_after_reboot", "expect_boot_restored"))
+                for name in ("docker_guest", "scenario_boot_restore_after_reboot",
+                             "expect_boot_restored"))
             result = bash(f"""scenario_dir={directory} manager={manager} G=/g
 {functions}
 bridge_ifindex() {{ head -n 1 {directory}/indexes; sed -i 1d {directory}/indexes; }}
 confirm_baseline() {{ BASELINE_ID=mfw-e655f421f7974912fe8161ec; APPLY_ID=$BASELINE_ID; }}
 owned_table() {{ echo table >"$1"; }}; foreign_begin() {{ :; }}; reboot_guest() {{ :; }}
 boot_result() {{ cp {directory}/boot "$1"; }}
-expect_restored_before_network() {{ :; }}; start_listener() {{ :; }}; vm_ssh() {{ :; }}
+expect_restored_before_network() {{ :; }}; groot() {{ :; }}
 status() {{ STATUS_FILE={directory}/report
     STATUS_RC=$([[ "$(json_get "$STATUS_FILE" overall)" == healthy ]] && echo 0 || echo 1); }}
-groot() {{ if [[ "$1 ${{2:-}}" == "ip netns" ]]; then {client}; fi; }}
-apply_policy() {{ echo REPLAN; }}; confirm_new() {{ :; }}; expect_confirmed() {{ :; }}
-expect_healthy() {{ [[ {remedy} == healthy ]] || die 'still degraded'; }}
 scenario_boot_restore_after_reboot
 """)
-            details = (base / "details.txt").read_text() if (base / "details.txt").exists() else ""
-        return result.returncode == 0, result.stdout + details + result.stderr
+        return result.returncode == 0, result.stdout + result.stderr
 
-    @staticmethod
-    def changed(**items):
-        return {**json.loads(json.dumps(DOCKER0_DRIFT)), **items}
-
-    def test_the_real_report_of_the_debian_guest_takes_the_docker0_branch(self):
-        passed, log = self.reboot(DOCKER0_DRIFT)
-        self.assertTrue(passed, log)
-        self.assertIn("REPLAN", log)
-        self.assertIn("docker0 ifindex planned 3, live 5", log)
-        self.assertIn("status branch: degraded only by the renumbered docker0", log)
-
-    def test_a_healthy_report_needs_no_new_plan(self):
-        healthy = self.changed(overall="healthy",
-                               docker_publications={"status": "no_forward_rules", "details": []})
-        for manager, ifindexes in (("docker", ("3", "3")), ("none", ())):
+    def test_a_healthy_report_passes_with_a_renumbered_docker0(self):
+        healthy = {**DOCKER0_DRIFT, "overall": "healthy",
+                   "docker_publications": {"status": "in_sync", "details": []}}
+        for manager, ifindexes in (("docker", ("3", "5")), ("none", ())):
             with self.subTest(manager):
-                passed, log = self.reboot(healthy, manager=manager, ifindexes=ifindexes)
+                passed, log = self.reboot(healthy, ifindexes=ifindexes, manager=manager)
                 self.assertTrue(passed, log)
-                self.assertNotIn("REPLAN", log)
-                self.assertIn("status branch: healthy", log)
 
-    def test_the_limit_is_accepted_only_when_it_is_all_that_is_wrong(self):
-        summary = json.loads(json.dumps(DOCKER0_DRIFT["confirmed_plan"]))
-        summary["summary"]["defaults"] = ["input ipv4: deny"]
-        detail = DOCKER0_DRIFT["docker_publications"]["details"][0]
-        for why, report, arguments in (
-            ("no Docker in the guest", DOCKER0_DRIFT, {"manager": "none"}),
-            ("docker0 kept its ifindex", DOCKER0_DRIFT, {"ifindexes": ("3", "3")}),
-            ("other indexes than the guest's", DOCKER0_DRIFT, {"ifindexes": ("3", "7")}),
-            ("another bridge", self.changed(docker_publications={
-                "status": "drifted", "details": [detail.replace("docker0", "br-1")]}), {}),
-            ("a second detail", self.changed(docker_publications={
-                "status": "drifted", "details": [detail, "more"]}), {}),
-            ("unknown publications", self.changed(docker_publications={
-                "status": "unknown", "details": [detail]}), {}),
-            ("another bad item", self.changed(conflicts={"state": "refused"}), {}),
-            ("a closed SSH port", self.changed(ssh_access={"state": "closed_by_policy",
-                                                           "details": ["x"]}), {}),
-            ("an item this check does not know", self.changed(novel={"state": "bad"}), {}),
-            ("no FORWARD default deny", self.changed(confirmed_plan=summary), {}),
-            ("another transaction", self.changed(confirmed_plan={
-                **DOCKER0_DRIFT["confirmed_plan"], "transaction_id": "mfw-other"}), {}),
-            ("the client is admitted", DOCKER0_DRIFT, {"probe": "answers"}),
-            ("the client path is down", DOCKER0_DRIFT, {"probe": "unreachable"}),
-            ("the new plan does not help", DOCKER0_DRIFT, {"remedy": "degraded"}),
-        ):
-            with self.subTest(why):
-                passed, log = self.reboot(report, **arguments)
-                self.assertFalse(passed, log)
+    def test_the_drift_of_a_renumbered_docker0_is_a_failure(self):
+        passed, log = self.reboot(DOCKER0_DRIFT)
+        self.assertFalse(passed, log)
 
 
 class OrderingCycleTests(unittest.TestCase):
@@ -2607,6 +2562,34 @@ class LiveRestoreTests(unittest.TestCase):
         body = shell_function(SUITE_PATH, "cleanup_scenario")
         self.assertLess(body.index("docker-daemon.json.saved"), body.index("vps-live-restore.py off"))
         self.assertIn("systemctl restart docker.service", body)
+
+
+class UdpServiceTests(unittest.TestCase):
+    """guest/vps-udp-service.py on the loopback: an answered and a closed port."""
+
+    def test_the_probe_succeeds_only_against_the_server(self):
+        script = str(KVM / "guest" / "vps-udp-service.py")
+
+        def probe(host, port):
+            return subprocess.run([sys.executable, "-I", script, "probe", host, host, str(port)],
+                                  capture_output=True, text=True, timeout=30).returncode
+
+        def free_port():
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+                sock.bind(("::", 0))
+                return sock.getsockname()[1]
+
+        port, closed = free_port(), free_port()
+        server = subprocess.Popen([sys.executable, "-I", script, "serve", str(port)])
+        try:
+            for host in ("127.0.0.1", "::1"):
+                with self.subTest(host):
+                    # The first probes can run before the server has bound.
+                    self.assertIn(0, (probe(host, port) for _ in range(20)))
+                    self.assertEqual(probe(host, closed), 1)
+        finally:
+            server.kill()
+            server.wait()
 
 
 class UdpProbeTests(unittest.TestCase):

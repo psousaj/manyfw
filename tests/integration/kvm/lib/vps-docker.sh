@@ -187,10 +187,9 @@ source_deny_policy() {
     policy_rule vps-src docker:vps-src host:local-address:172.31.91.1 18101 allow 10
 }
 
-# No FORWARD default deny (`default_action = "allow"`), on purpose: with one,
-# an exempted non-source bridge such as docker0 whose ifindex a reboot changed
-# keeps status degraded until a new plan, and these scenarios judge the source
-# set. The explicit denies close the port to everything the set does not admit.
+# No FORWARD default deny (`default_action = "allow"`): these scenarios judge
+# the source set. The explicit denies close the port to everything the set does
+# not admit.
 source_policy() {
     printf 'version = 2\ndefault_action = "allow"\n\n'
     policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
@@ -682,8 +681,10 @@ scenario_debian_docker_source_create_element() {
 # vps_intent_network NAME INDEX: a dual-stack network whose bridge Docker names
 # itself (`br-` and twelve hex digits), as an orchestrator creates them.
 vps_intent_network() {
-    groot docker network create --label mfw-vps --ipv6 --subnet "172.31.$2.0/24" \
-        --subnet "fd00:6d66:77$2::/64" "$1" >/dev/null
+    local name=$1 index=$2
+    shift 2
+    groot docker network create --label mfw-vps --ipv6 --subnet "172.31.$index.0/24" \
+        --subnet "fd00:6d66:77$index::/64" "$@" "$name" >/dev/null
 }
 # vps_intent_server NAME NETWORK PORT: a dual-stack server published on every
 # host address.
@@ -691,6 +692,26 @@ vps_intent_server() {
     groot docker run --detach --restart=always --name "$1" --label mfw-vps \
         --label "com.manyfw.service-id=$1" --network "$2" --publish "$3:8080" \
         python:3.12-alpine python3 -u -c "$(cat "$KVM_DIR/guest/vps-listen-dual.py")" 8080 >/dev/null
+}
+
+# vps_intent_udp NAME NETWORK PORT: a dual-stack UDP server published on every
+# host address.
+vps_intent_udp() {
+    groot docker run --detach --restart=always --name "$1" --label mfw-vps \
+        --label "com.manyfw.service-id=$1" --network "$2" --publish "$3:8080/udp" \
+        python:3.12-alpine python3 -u -c "$(cat "$KVM_DIR/guest/vps-udp-service.py")" serve 8080 >/dev/null
+}
+# udp_probe SOURCE HOST PORT, from the client namespace.
+udp_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-udp-service.py" probe "$1" "$2" "$3"; }
+# expect_intent_udp STAGE PORT: the allowed source only, IPv4 and IPv6.
+expect_intent_udp() {
+    wait_until 60 "UDP port $2 over IPv4 from the allowed source ($1)" udp_probe 198.18.51.2 198.18.51.1 "$2"
+    wait_until 60 "UDP port $2 over IPv6 from the allowed source ($1)" udp_probe 2001:db8:77::2 2001:db8:77::1 "$2"
+    guest_fails udp_probe 198.18.51.3 198.18.51.1 "$2" >"$scenario_dir/$1-udp-other4.txt" 2>&1 \
+        || die "UDP port $2 answers a source no rule allows over IPv4 ($1)"
+    guest_fails udp_probe 2001:db8:77::3 2001:db8:77::1 "$2" >"$scenario_dir/$1-udp-other6.txt" 2>&1 \
+        || die "UDP port $2 answers a source no rule allows over IPv6 ($1)"
+    ok "$1: UDP port $2 answers the allowed source only, IPv4 and IPv6"
 }
 
 # vps_public_proxy NAME NETWORK: a dual-stack server publishing 80 and 443.
@@ -711,6 +732,12 @@ expect_public_ports() {
         done
     done
     ok "$1: ports 80 and 443 answer every source, IPv4 and IPv6"
+}
+
+# A host program on PORT over IPv4 and IPv6, until the next boot or the cleanup.
+start_dual_host_listener() {
+    groot sh -c "nohup python3 -I $G/vps-listen-dual.py $1 >/dev/null 2>&1 </dev/null &"
+    wait_until 30 "the harness listener on port $1" listening "$1"
 }
 
 # client_probe SOURCE HOST PORT, from the client namespace.
@@ -751,6 +778,20 @@ expect_forward_check_in_sync() {
     [[ "$rc" == 0 && "$(json_get "$report" status)" == in_sync ]] \
         || die "forward-check is not in sync ($1): $(cat "$report")"
 }
+# expect_drift STAGE NEEDLE: forward-check reports drift saying NEEDLE, and
+# status is not healthy.
+expect_drift() {
+    local report="$scenario_dir/$1-forward-check.json" rc=0
+    groot manyfw forward-check >"$report" 2>"$scenario_dir/$1-forward-check.err" || rc=$?
+    [[ "$rc" == 1 && "$(json_get "$report" status)" == drifted ]] \
+        || die "forward-check does not report drift ($1): $(cat "$report")"
+    grep -qF -- "$2" "$report" || die "the drift does not say $2 ($1): $(cat "$report")"
+    status "$1"
+    [[ "$(json_get "$STATUS_FILE" overall)" != healthy ]] \
+        || die "status is healthy beside the drift ($1)"
+    ok "$1: forward-check reports the drift"
+}
+
 # Read-only commands only: `status` and `forward-check`.
 expect_no_reapply_needed() {
     expect_healthy "$1"
@@ -765,6 +806,7 @@ intent_policy() {
     policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
     printf '[[rules]]\nid = "%s"\nsource = "zone:clients"\ndestination = "%s"\nprotocol = "tcp"\nport_scope = "any"\naction = "allow"\npriority = %s\n\n' \
         clients-host host:self 10 clients-published host:published 20
+    printf '[[rules]]\nid = "clients-udp"\nsource = "zone:clients"\ndestination = "host:published"\nprotocol = "udp"\nport_scope = "any"\naction = "allow"\npriority = 21\n\n'
     policy_rule containers-host 'docker:*' host:self 18101 allow 30
     # Listed ports, adjacent ones included; nothing publishes 81.
     policy_rule public-web any host:published '80, 81, 443' allow 25
@@ -772,31 +814,43 @@ intent_policy() {
 
 # One Apply and confirm; then Docker's lifecycle with no further ManyFW command
 # but `status` and `forward-check`: a new network with a service on a new port,
-# a new name and address in a recreated network, a Docker restart, a reboot, a
-# network created after the reboot, and a host program on the port of a removed
-# container.
+# a new name and address in a recreated network, a paused container, a Docker
+# restart, a reboot, a network created after the reboot, and a host program on
+# the port of a removed container. Another manager's translation and a bridge
+# that is not Docker's are drift until they are gone.
 scenario_docker_published_intent_without_reapply() {
+    local transaction
     docker_clean
     reset_manyfw
     add_other_client_address
     vps_intent_network vpsfirst 95
     vps_intent_server vps-first vpsfirst 18080
-    vps_network vpspeer 172.31.96.0/24 mfw-vps6
-    vps_container vps-peer vpspeer 172.31.96.10 vps-peer python:3.12-alpine sleep 86400
+    vps_intent_udp vps-udp vpsfirst 18086
+    # A bridge Docker is told to name itself, dual-stack too.
+    vps_network vpspeer 172.31.94.0/24 mfw-vps6 --ipv6 --subnet fd00:6d66:7794::/64
+    vps_container vps-peer vpspeer 172.31.94.10 vps-peer python:3.12-alpine sleep 86400
     start_egress_listener
     start_dual_listener
     start_listener 18101
+    start_listener 18102
     # Positive controls, before any policy.
     wait_until 60 'the published port over IPv4' client_probe 198.18.51.3 198.18.51.1 18080
     wait_until 60 'the published port over IPv6' client_probe 2001:db8:77::3 2001:db8:77::1 18080
-    expect_container_paths before-policy vps-peer 172.31.96.1
+    wait_until 60 'the published UDP port over IPv4' udp_probe 198.18.51.3 198.18.51.1 18086
+    wait_until 60 'the published UDP port over IPv6' udp_probe 2001:db8:77::3 2001:db8:77::1 18086
+    wait_until 60 'the host port no rule allows containers' container_connects vps-peer 172.31.94.1 18102
+    expect_container_paths before-policy vps-peer 172.31.94.1
 
     intent_policy | stage_policy intent
     apply_policy apply intent 90
+    transaction=$APPLY_ID
     confirm_new confirm
     expect_confirmed confirm
     expect_intent_port confirmed 18080
-    expect_container_paths confirmed vps-peer 172.31.96.1
+    expect_intent_udp confirmed 18086
+    expect_container_paths confirmed vps-peer 172.31.94.1
+    expect_container_denied vps-peer 172.31.94.1 18102
+    ok 'a container is refused a host port docker:* does not name'
     grep -qF 'tcp port(s) 80, 81, 443 (source any) are reachable from the internet' \
         "$scenario_dir/apply-apply.err" || die 'Apply did not name the public ports'
 
@@ -809,10 +863,20 @@ scenario_docker_published_intent_without_reapply() {
     vps_public_proxy vps-proxy-next vpsfirst
     expect_public_ports moved-proxy
     expect_no_reapply_needed moved-proxy
-    # Docker's drops around an internal network are not the public rules'.
-    groot docker network create --label mfw-vps --internal vpsinternal >/dev/null
+    # Docker's drops around an internal network are not the public rules', and
+    # its containers still have no way out.
+    vps_intent_network vpsinternal 93 --internal
+    vps_container vps-isolated vpsinternal 172.31.93.10 vps-isolated python:3.12-alpine sleep 86400
     expect_public_ports internal-network
     expect_no_reapply_needed internal-network
+    expect_container_denied vps-isolated 198.18.51.2 18090
+    expect_container_denied vps-isolated 2001:db8:77::2 18091
+    ok 'a container of an internal network has no egress, IPv4 or IPv6'
+
+    groot docker pause vps-first >/dev/null
+    expect_no_reapply_needed paused
+    groot docker unpause vps-first >/dev/null
+    expect_intent_port unpaused 18080
 
     vps_intent_network vpslater 97
     vps_intent_server vps-later vpslater 18082
@@ -829,6 +893,7 @@ scenario_docker_published_intent_without_reapply() {
     wait_until 90 'Docker after its restart' groot docker info
     expect_intent_port redeployed 18082
     expect_intent_port redeployed 18080
+    expect_intent_udp redeployed 18086
     expect_container_paths redeployed vps-renamed 172.31.98.1
     expect_no_reapply_needed redeployed
 
@@ -839,9 +904,12 @@ scenario_docker_published_intent_without_reapply() {
     start_egress_listener
     start_dual_listener
     start_listener 18101
+    start_listener 18102
     expect_intent_port rebooted 18080
     expect_intent_port rebooted 18082
+    expect_intent_udp rebooted 18086
     expect_container_paths rebooted vps-renamed 172.31.98.1
+    expect_container_denied vps-renamed 172.31.98.1 18102
     expect_public_ports rebooted
     vps_intent_network vpsnew 99
     vps_intent_server vps-new vpsnew 18083
@@ -849,20 +917,41 @@ scenario_docker_published_intent_without_reapply() {
     expect_container_paths after-reboot-network vps-new 172.31.99.1
     expect_no_reapply_needed rebooted
 
-    # The same port served by a host program once its container is gone
-    # (IPv4: the listener has no IPv6).
+    # Another manager's translation of a published port, after Docker's own in
+    # the hook so that no packet takes it, and a bridge of Docker's name form
+    # that is not Docker's: each is drift until it is gone.
+    groot sh -c '/usr/sbin/nft add table ip vps_dnat
+/usr/sbin/nft add chain ip vps_dnat pre "{ type nat hook prerouting priority -90; policy accept; }"
+/usr/sbin/nft add rule ip vps_dnat pre tcp dport 18080 dnat to 192.0.2.99:8080'
+    expect_drift foreign-dnat 'translat'
+    groot /usr/sbin/nft delete table ip vps_dnat
+    expect_no_reapply_needed foreign-dnat-removed
+    groot ip link add br-0000feed type bridge
+    expect_drift foreign-bridge br-0000feed
+    groot ip link delete br-0000feed
+    expect_no_reapply_needed foreign-bridge-removed
+
+    # The same port served by a host program once its container is gone.
     groot docker rm --force vps-new >/dev/null
-    start_listener 18083
-    wait_until 60 'a host program on the published port' client_probe 198.18.51.2 198.18.51.1 18083
-    guest_fails client_probe 198.18.51.3 198.18.51.1 18083 >"$scenario_dir/host-program-other.txt" 2>&1 \
-        || die 'the host program answers a source no rule allows'
-    ok 'a host program on the port answers the allowed source only'
+    start_dual_host_listener 18083
+    wait_until 60 'a host program on the published port over IPv4' client_probe 198.18.51.2 198.18.51.1 18083
+    wait_until 60 'a host program on the published port over IPv6' client_probe 2001:db8:77::2 2001:db8:77::1 18083
+    guest_fails client_probe 198.18.51.3 198.18.51.1 18083 >"$scenario_dir/host-program-other4.txt" 2>&1 \
+        || die 'the host program answers a source no rule allows over IPv4'
+    guest_fails client_probe 2001:db8:77::3 2001:db8:77::1 18083 >"$scenario_dir/host-program-other6.txt" 2>&1 \
+        || die 'the host program answers a source no rule allows over IPv6'
+    ok 'a host program on the port answers the allowed source only, IPv4 and IPv6'
     # A public port is public whoever serves it.
     groot docker rm --force vps-proxy-next >/dev/null
-    start_listener 80
-    wait_until 60 'a host program on a public port' client_probe 198.18.51.3 198.18.51.1 80
-    ok 'a host program on a public port answers every source'
+    start_dual_host_listener 80
+    wait_until 60 'a host program on a public port over IPv4' client_probe 198.18.51.3 198.18.51.1 80
+    wait_until 60 'a host program on a public port over IPv6' client_probe 2001:db8:77::3 2001:db8:77::1 80
+    ok 'a host program on a public port answers every source, IPv4 and IPv6'
     # Docker's changes are the scenario's; what follows only reads.
     foreign_begin
     expect_no_reapply_needed host-program
+    # One Apply carried the policy through everything above.
+    status one-apply
+    expect_status confirmed_plan.transaction_id "$transaction"
+    ok 'the confirmed transaction is still the only Apply'
 }

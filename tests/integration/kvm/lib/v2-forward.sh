@@ -47,7 +47,7 @@ v2_plan_from_live_docker() {
     vm_ssh sudo manyfw plan --input /tmp/issue65-planner-input.json \
         >"$evidence/$evidence_name-plan.json"
     python3 - "$evidence/$evidence_name-plan.json" "$host_port" <<'PY'
-import json, sys
+import json, re, sys
 bundle = json.load(open(sys.argv[1], encoding="utf-8"))
 host_port = int(sys.argv[2])
 plan = bundle["plan"]
@@ -75,9 +75,16 @@ if len(bridges) != 1 or not bridges[0].startswith(expected_prefix):
 if allow.get("excluded_source_interfaces") != bridges:
     raise SystemExit(
         f"FORWARD allow does not exclude its DNAT's ingress bridge: {allow.get('excluded_source_interfaces')!r}")
+# Docker's bridges are exempted by name form, binding no link index: a bridge
+# Docker named (br- and twelve hex digits) is covered without being listed.
+by_form = re.fullmatch(r"br-[0-9a-f]{12}", bridges[0]) is not None
 exemptions = kinds("ForwardIngressExemption")
-if len(exemptions) != 2 or any(not {"lo", bridges[0]} <= set(e["interfaces"]) for e in exemptions):
-    raise SystemExit(f"forward default exemption lacks lo or the container bridge: {exemptions!r}")
+if len(exemptions) != 2 or any(
+        e.get("docker_bridges") is not True or e.get("bridge_links")
+        or not {"lo", "docker0"} <= set(e["interfaces"])
+        or not (by_form or bridges[0] in e["interfaces"])
+        for e in exemptions):
+    raise SystemExit(f"forward default exemption lacks lo or does not cover the container bridge: {exemptions!r}")
 defaults = [d for d in kinds("SetManagedDefault") if d["path"] == "forward"]
 if sorted(d["family"] for d in defaults) != ["ipv4", "ipv6"] or any(d["action"] != "Deny" for d in defaults):
     raise SystemExit(f"expected a FORWARD deny default per family: {defaults!r}")
