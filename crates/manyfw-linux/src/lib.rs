@@ -12,10 +12,10 @@ mod trust;
 pub use firewall::{
     CaptureScope, CapturedFirewall, DockerNatEvidence, DockerNatMapping, FirewallObservationError,
     IptablesNftDumps, LegacyFirewallObservation, OwnTranslation, capture_firewall,
-    conflicting_port_translations_captured, docker_dnat_identity, legacy_observation_from_dump,
-    nft_foreign_ruleset, observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
-    observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_captured,
-    verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
+    conflicting_port_translations_captured, docker_dnat_candidates, docker_dnat_identity,
+    legacy_observation_from_dump, nft_foreign_ruleset, observe_captured_firewall, observe_firewall,
+    observe_iptables_nft_dumps, observe_legacy_firewall, parse_nft_rule_observations,
+    verify_docker_nat_captured, verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
 };
 pub use proved::{
     ObservedFacts, ProvedFacts, hooks_without_foreign_chains, live_hook_without_foreign_chains,
@@ -495,6 +495,26 @@ pub fn link_dumps() -> Result<(Vec<NetworkInterface>, Vec<InterfaceAddress>), St
     }
     let addresses = netlink::local_address_dump()?;
     Ok((links.records, addresses))
+}
+
+/// This namespace's routes, read-only through rtnetlink, for telling an
+/// uplink from a container bridge. A failed dump of either family is an
+/// error: a missing default route would pass an uplink for a bridge. A route
+/// with a detail this reader cannot state is listed (without an interface
+/// when that is what it cannot state).
+pub fn route_dump() -> Result<Vec<NetworkRoute>, String> {
+    let routes = netlink::routes().map_err(|error| format!("the route dump failed: {error:?}"))?;
+    if routes
+        .limitations
+        .iter()
+        .any(|limitation| *limitation != host::Limitation::UnsupportedDimension)
+    {
+        return Err(format!(
+            "the route dump is partial ({:?})",
+            routes.limitations
+        ));
+    }
+    Ok(routes.records)
 }
 
 /// What this host delivers to its own sockets, read-only, per family, by

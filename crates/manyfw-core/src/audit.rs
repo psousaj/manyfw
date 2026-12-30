@@ -331,6 +331,7 @@ pub fn evaluate(
                 endpoint.protocol,
                 endpoint.family,
                 endpoint.container_port,
+                &endpoint.host,
             );
             let subject = resource.clone();
             let unexpected = matching.is_empty()
@@ -570,6 +571,7 @@ pub(crate) fn matching_rules(
     protocol: crate::docker::TransportProtocol,
     family: crate::docker::IpFamily,
     port: u16,
+    host: &crate::docker::HostBinding,
 ) -> (Vec<String>, String) {
     let wanted = match protocol {
         crate::docker::TransportProtocol::Tcp => Protocol::Tcp,
@@ -577,7 +579,12 @@ pub(crate) fn matching_rules(
     };
     let mut ids = Vec::new();
     for rule in &policy.rules {
+        // `host:published` names host ports, whoever publishes them; never
+        // a loopback-only publication.
+        let published = crate::is_host_published(&rule.destination);
+        let port = if published { host.port } else { port };
         let destination_matches = match &rule.destination {
+            _ if published => !host.address.is_some_and(|address| address.is_loopback()),
             Selector::Docker(value) => value == identity || format!("docker:{value}") == identity,
             Selector::Identity(value) => value == identity,
             Selector::Host(_) => false,

@@ -7,11 +7,11 @@
 //! helpers for everything the two versions share.
 
 use super::{
-    Action, Diagnostic, DiagnosticCode, ErrorCode, NatAction, NatChain, NatRule, NormalizedPolicy,
-    Overlap, PolicyError, PortScope, Protocol, RawPort, RawRule, Rule, Schema, Selector, Severity,
-    Validation, ValidationReport, Zone, analyze_rules, check_duplicate_ids, compare_port_scope,
-    missing, normalize_ports, normalize_rule, normalize_zone_members, parse_port,
-    parse_prefixed_selector, parse_protocol, ports_overlap, protocol_key, selector_key,
+    Action, Diagnostic, DiagnosticCode, ErrorCode, InterfaceSelector, NatAction, NatChain, NatRule,
+    NormalizedPolicy, Overlap, PolicyError, PortScope, Protocol, RawPort, RawRule, Rule, Schema,
+    Selector, Severity, Validation, ValidationReport, Zone, analyze_rules, check_duplicate_ids,
+    compare_port_scope, missing, normalize_ports, normalize_rule, normalize_zone_members,
+    parse_port, parse_prefixed_selector, parse_protocol, ports_overlap, protocol_key, selector_key,
     selector_overlap, sort_diagnostics, sort_rules, validate_rule_id,
 };
 use serde::Deserialize;
@@ -20,6 +20,24 @@ use std::net::{IpAddr, Ipv4Addr};
 
 /// The host id that names any address of this host.
 pub(crate) const HOST_SELF: &str = "self";
+/// The host id `host:published`: these host ports, whoever serves them.
+pub(crate) const HOST_PUBLISHED: &str = "published";
+/// The `docker:` id `docker:*`: any container on this host. `*` is not a
+/// character a logical identity may hold, so it never names one.
+pub(crate) const ANY_CONTAINER: &str = "*";
+
+/// Whether `selector` is `host:published`: a destination that names host
+/// ports, whoever serves them (a container behind DNAT, docker-proxy, or a
+/// host program).
+pub fn is_host_published(selector: &Selector) -> bool {
+    matches!(selector, Selector::Host(id) if id == HOST_PUBLISHED)
+}
+
+/// Whether `selector` is `docker:*`, any container on this host: a source
+/// matched by the bridge it arrives from, never by identity or address.
+pub fn is_any_container(selector: &Selector) -> bool {
+    matches!(selector, Selector::Docker(id) if id == ANY_CONTAINER)
+}
 /// The prefix of the host id that names one observed local address.
 pub(crate) const HOST_LOCAL_ADDRESS_PREFIX: &str = "local-address:";
 
@@ -108,7 +126,8 @@ pub(crate) fn normalize(raw: RawConfigV2) -> Result<ValidationReport, PolicyErro
     sort_rules(&mut rules);
     sort_nat(&mut nat);
 
-    let mut diagnostics = analyze_rules(&rules)?;
+    let mut diagnostics = analyze_published(&rules, &zones)?;
+    diagnostics.extend(analyze_rules(&rules)?);
     diagnostics.extend(analyze_nat(&nat)?);
     sort_diagnostics(&mut diagnostics);
 
@@ -236,6 +255,9 @@ pub(crate) fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
         }
         _ => {}
     }
+    if let Some(detail) = intent_shape_refusal(rule) {
+        return Err(position_error(detail));
+    }
     if matches!(rule.source, Selector::Docker(_)) && rule.action != Action::Allow {
         return Err(Validation {
             code: ErrorCode::InvalidAction,
@@ -272,6 +294,376 @@ pub(crate) fn validate_rule(rule: &Rule) -> Result<(), PolicyError> {
         }
     }
     Ok(())
+}
+
+/// Two allows one of which names `host:published` or `docker:*`.
+pub(crate) fn is_intent_allow_pair(left: &Rule, right: &Rule) -> bool {
+    let intent =
+        |rule: &Rule| is_host_published(&rule.destination) || is_any_container(&rule.source);
+    left.action == Action::Allow && right.action == Action::Allow && (intent(left) || intent(right))
+}
+
+/// Why a rule naming `host:published` or `docker:*` is not one of their
+/// shapes, whatever its zones say. The planner repeats it on its input.
+pub(crate) fn intent_shape_refusal(rule: &Rule) -> Option<String> {
+    let allow_ports = |selector: &str| {
+        if rule.action != Action::Allow {
+            Some(format!(
+                "rule {:?}: {selector} accepts only action = \"allow\"",
+                rule.id
+            ))
+        } else if !matches!(rule.protocol, Protocol::Tcp | Protocol::Udp) {
+            Some(format!(
+                "rule {:?}: {selector} names ports; protocol must be \"tcp\" or \"udp\"",
+                rule.id
+            ))
+        } else {
+            None
+        }
+    };
+    if is_host_published(&rule.source) {
+        return Some(format!(
+            "rule {:?}: host:published is only a destination",
+            rule.id
+        ));
+    }
+    if is_any_container(&rule.destination) {
+        return Some(format!("rule {:?}: docker:* is only a source", rule.id));
+    }
+    if is_host_published(&rule.destination) {
+        if let Some(detail) = allow_ports("host:published") {
+            return Some(detail);
+        }
+    }
+    if is_any_container(&rule.source) {
+        if let Some(detail) = allow_ports("a docker:* source") {
+            return Some(detail);
+        }
+        if !matches!(&rule.destination, Selector::Host(id) if id == HOST_SELF || id == HOST_PUBLISHED)
+        {
+            return Some(format!(
+                "rule {:?}: a docker:* source is accepted only to host:self or host:published",
+                rule.id
+            ));
+        }
+    }
+    None
+}
+
+/// Whether `ports` is every port: `port_scope = "any"` or the full range.
+pub(crate) fn covers_every_port(ports: &PortScope) -> bool {
+    match ports {
+        PortScope::Any => true,
+        PortScope::Specific(ranges) => ranges
+            .iter()
+            .any(|range| range.start <= 1 && range.end == u16::MAX),
+        PortScope::NotApplicable => false,
+    }
+}
+
+/// Why `source` cannot be the source of a `host:published` allow, whatever
+/// the host looks like: it must name addresses or interfaces of its own, and
+/// an interface pattern may match any of them. The planner repeats it on its
+/// input.
+pub(crate) fn published_source_refusal(
+    source: &Selector,
+    zones: &BTreeMap<String, Zone>,
+) -> Option<String> {
+    match source {
+        Selector::Any | Selector::Cidr(_) => None,
+        Selector::Docker(id) if id == ANY_CONTAINER => None,
+        Selector::Zone(name) => {
+            let Some(zone) = zones.get(name) else {
+                return Some(format!("zone {name} is not defined"));
+            };
+            zone.interfaces
+                .iter()
+                .any(|interface| matches!(interface, InterfaceSelector::Glob(_)))
+                .then(|| {
+                    format!(
+                        "zone {name} names an interface pattern, which may match the uplink; name the interfaces"
+                    )
+                })
+        }
+        Selector::Docker(_) | Selector::Host(_) | Selector::Identity(_) => {
+            Some("only any, zone:, cidr: and docker:* sources are accepted".into())
+        }
+    }
+}
+
+/// Whether every address of `network` is private, link-local, carrier-grade
+/// NAT (Tailscale's) or loopback space: none the internet routes to us.
+pub fn is_private_network(network: &ipnet::IpNet) -> bool {
+    [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "fc00::/7",
+        "fe80::/10",
+        "::1/128",
+    ]
+    .iter()
+    .any(|private| {
+        private
+            .parse::<ipnet::IpNet>()
+            .is_ok_and(|private| private.contains(network))
+    })
+}
+
+/// Whether a `host:published` source is open to the internet, as far as its
+/// addresses alone tell: `any`, or a `cidr:`/subnet-only zone holding a
+/// public address. `None` for a zone of interfaces, which the host's default
+/// routes decide.
+pub(crate) fn public_by_address(source: &Selector, zones: &BTreeMap<String, Zone>) -> Option<bool> {
+    match source {
+        Selector::Any => Some(true),
+        Selector::Cidr(network) => Some(!is_private_network(network)),
+        Selector::Zone(name) => {
+            let zone = zones.get(name)?;
+            let private = !zone.subnets.is_empty() && zone.subnets.iter().all(is_private_network);
+            if zone.interfaces.is_empty() {
+                Some(!private)
+            } else {
+                private.then_some(false)
+            }
+        }
+        _ => Some(false),
+    }
+}
+
+/// Whether `ports` are individually listed ports only: no range, not every
+/// port. All a source open to the internet may be given.
+pub fn listed_ports_only(ports: &PortScope) -> bool {
+    matches!(ports, PortScope::Specific(ranges)
+        if !ranges.is_empty() && ranges.iter().all(|range| range.start == range.end))
+}
+
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+        Protocol::Icmp => "icmp",
+        Protocol::Icmpv6 => "icmpv6",
+    }
+}
+
+/// The ports of `ports` as an operator reads them.
+fn ports_list(ports: &PortScope) -> String {
+    match ports {
+        PortScope::Specific(ranges) => ranges
+            .iter()
+            .map(|range| {
+                if range.start == range.end {
+                    range.start.to_string()
+                } else {
+                    format!("{}-{}", range.start, range.end)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "any".into(),
+    }
+}
+
+/// What the operator is told about a `host:published` allow the internet
+/// reaches.
+pub(crate) fn public_warning(rule: &Rule, zones: &BTreeMap<String, Zone>) -> String {
+    // A source naming no narrower address excludes CGNAT on IPv4.
+    let every_address = match &rule.source {
+        Selector::Any => true,
+        Selector::Cidr(network) => network.prefix_len() == 0 && network.addr().is_ipv4(),
+        Selector::Zone(name) => zones.get(name).is_some_and(|zone| {
+            zone.subnets.is_empty()
+                || zone
+                    .subnets
+                    .iter()
+                    .any(|subnet| subnet.prefix_len() == 0 && subnet.addr().is_ipv4())
+        }),
+        _ => false,
+    };
+    format!(
+        "rule {}: {} port(s) {} (source {}) are reachable from the internet, whoever serves them now or later: a container that later publishes one, or a program of this host that listens on one, becomes reachable too{}",
+        rule.id,
+        protocol_name(rule.protocol),
+        ports_list(&rule.ports),
+        selector_key(&rule.source),
+        if every_address {
+            "; this rule does not admit IPv4 sources in 100.64.0.0/10 (Tailscale's range), which need a rule of their own"
+        } else {
+            ""
+        }
+    )
+}
+
+/// What the operator is told about a `docker:*` allow of every port.
+pub(crate) fn every_container_warning(rule: &Rule) -> Option<String> {
+    (is_any_container(&rule.source) && covers_every_port(&rule.ports)).then(|| {
+        format!(
+            "rule {}: every container reaches every {} program listening on this host's non-loopback addresses, those installed later included",
+            rule.id,
+            protocol_name(rule.protocol)
+        )
+    })
+}
+
+/// Whether two sources are proven to share a packet, proven not to, or
+/// neither (`None`), by their interfaces and subnets.
+fn sources_overlap(
+    deny: &Selector,
+    allow: &Selector,
+    zones: &BTreeMap<String, Zone>,
+) -> Option<bool> {
+    if deny == allow || *deny == Selector::Any || *allow == Selector::Any {
+        return Some(true);
+    }
+    let members = |selector: &Selector| match selector {
+        Selector::Zone(name) => zones
+            .get(name)
+            .map(|zone| (zone.interfaces.clone(), zone.subnets.clone())),
+        Selector::Cidr(network) => Some((Vec::new(), vec![*network])),
+        _ => None,
+    };
+    let (deny_interfaces, deny_subnets) = members(deny)?;
+    let (allow_interfaces, allow_subnets) = members(allow)?;
+    let interfaces = if deny_interfaces.is_empty() {
+        Some(true)
+    } else if allow_interfaces.is_empty() {
+        None
+    } else if deny_interfaces
+        .iter()
+        .any(|interface| allow_interfaces.contains(interface))
+    {
+        Some(true)
+    } else {
+        deny_interfaces
+            .iter()
+            .chain(&allow_interfaces)
+            .all(|interface| matches!(interface, InterfaceSelector::Exact(_)))
+            .then_some(false)
+    };
+    let subnets = if deny_subnets.is_empty() {
+        Some(true)
+    } else if allow_subnets.is_empty() {
+        None
+    } else {
+        Some(deny_subnets.iter().any(|left| {
+            allow_subnets
+                .iter()
+                .any(|right| left.contains(&right.network()) || right.contains(&left.network()))
+        }))
+    };
+    match (interfaces, subnets) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// The checks of `host:published` that need the zones: its sources, and the
+/// denies to this host that it would not obey. Such a deny acts on INPUT
+/// only, while a published port is reached through FORWARD.
+fn analyze_published(
+    rules: &[Rule],
+    zones: &BTreeMap<String, Zone>,
+) -> Result<Vec<Diagnostic>, PolicyError> {
+    let mut diagnostics = Vec::new();
+    for rule in rules {
+        if let Some(message) = every_container_warning(rule) {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::BroadPortScope,
+                severity: Severity::Warning,
+                message,
+                location: Some(format!("rules[id=\"{}\"].port_scope", rule.id)),
+                rule_ids: vec![rule.id.clone()],
+            });
+        }
+    }
+    for rule in rules
+        .iter()
+        .filter(|rule| is_host_published(&rule.destination))
+    {
+        if let Some(reason) = published_source_refusal(&rule.source, zones) {
+            return Err(Validation {
+                code: ErrorCode::InvalidSelectorPosition,
+                message: format!(
+                    "rule {:?}: {} is not a source of host:published: {reason}",
+                    rule.id,
+                    selector_key(&rule.source)
+                ),
+            });
+        }
+        if public_by_address(&rule.source, zones) == Some(true) {
+            if !listed_ports_only(&rule.ports) {
+                return Err(Validation {
+                    code: ErrorCode::InvalidPortScope,
+                    message: format!(
+                        "rule {:?}: source {} is open to the internet, so host:published accepts only individually listed ports from it (no port_scope = \"any\", no ranges)",
+                        rule.id,
+                        selector_key(&rule.source)
+                    ),
+                });
+            }
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::BroadPortScope,
+                severity: Severity::Warning,
+                message: public_warning(rule, zones),
+                location: Some(format!("rules[id=\"{}\"].source", rule.id)),
+                rule_ids: vec![rule.id.clone()],
+            });
+        }
+        let spoofable = match &rule.source {
+            Selector::Cidr(_) => true,
+            Selector::Zone(name) => zones
+                .get(name)
+                .is_some_and(|zone| zone.interfaces.is_empty()),
+            _ => false,
+        };
+        if spoofable {
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::BroadPortScope,
+                severity: Severity::Warning,
+                message: "a host:published source matched by address alone can be spoofed on the uplink; name its interface in a zone".into(),
+                location: Some(format!("rules[id=\"{}\"].source", rule.id)),
+                rule_ids: vec![rule.id.clone()],
+            });
+        }
+        for deny in rules.iter().filter(|deny| {
+            deny.action != Action::Allow
+                && deny.priority <= rule.priority
+                && matches!(&deny.destination, Selector::Host(id)
+                    if id == HOST_SELF || id.starts_with(HOST_LOCAL_ADDRESS_PREFIX))
+                && deny.protocol == rule.protocol
+                && ports_overlap(&deny.ports, &rule.ports)
+        }) {
+            let detail = format!(
+                "deny rule {:?} acts on traffic delivered to this host only, so connections to a published container, which are forwarded, would still be admitted by rule {:?}; give the allow the higher precedence, or narrow one of them",
+                deny.id, rule.id
+            );
+            match sources_overlap(&deny.source, &rule.source, zones) {
+                Some(true) => {
+                    return Err(Validation {
+                        code: ErrorCode::Conflict,
+                        message: detail,
+                    });
+                }
+                None => diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::UnknownOverlap,
+                    severity: Severity::Warning,
+                    message: format!("if their sources overlap, {detail}"),
+                    location: Some(format!(
+                        "rules[id=\"{}\"],rules[id=\"{}\"]",
+                        deny.id, rule.id
+                    )),
+                    rule_ids: vec![deny.id.clone(), rule.id.clone()],
+                }),
+                Some(false) => {}
+            }
+        }
+    }
+    Ok(diagnostics)
 }
 
 fn nat_error(id: &str, message: impl std::fmt::Display) -> PolicyError {
@@ -364,7 +756,7 @@ fn normalize_nat(raw: RawNat, zones: &BTreeMap<String, Zone>) -> Result<NatRule,
             "zone:, cidr:, any",
         ),
     };
-    if !destination_allowed {
+    if !destination_allowed || is_host_published(&destination) {
         return Err(Validation {
             code: ErrorCode::InvalidSelectorPosition,
             message: format!(
@@ -419,7 +811,7 @@ fn normalize_nat(raw: RawNat, zones: &BTreeMap<String, Zone>) -> Result<NatRule,
             }
             PortScope::NotApplicable
         }
-        Some(protocol) => normalize_ports(raw.ports, raw.port_scope, protocol)?,
+        Some(protocol) => normalize_ports(raw.ports, raw.port_scope, protocol, false)?,
     };
     if chain == NatChain::Dstnat && !matches!(ports, PortScope::Specific(_)) {
         return Err(nat_error(

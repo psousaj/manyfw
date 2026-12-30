@@ -1,6 +1,6 @@
 use super::{
-    ForwardDrift, LiveLinks, NftBackend, STORE, SourceSetCheck, TxResult, backend_error,
-    check_allow_bridges, check_docker_drops, check_forward_docker_targets_with,
+    ForwardDrift, LiveLinks, LiveRoutes, NftBackend, STORE, SourceSetCheck, TxResult,
+    backend_error, check_allow_bridges, check_docker_drops, check_forward_docker_targets_with,
     check_forward_exemptions_in, check_source_set_networks_in, discover_live_docker,
     plan_has_docker_destinations, plan_has_docker_sources, plan_has_forward_rules,
     recovery_directory_metadata, source_links::live_source_links, verify_forward_nat,
@@ -68,7 +68,9 @@ pub(crate) fn forward_check() -> Report {
             live_source_links(record, observation)
         })
     };
-    check_confirmed_plan_and_sets(
+    // Who serves each `host:published` port now: information.
+    let served = std::cell::RefCell::new(Vec::new());
+    let mut report = check_confirmed_plan_and_sets(
         confirmed,
         |plan| NftBackend.verify_owned_rules(plan),
         |plan| {
@@ -89,6 +91,7 @@ pub(crate) fn forward_check() -> Report {
                 &observation.0,
                 &observation.1,
                 &manyfw_linux::local_delivery(),
+                &manyfw_linux::route_dump,
                 |docker| {
                     // One capture for every publication's verification and
                     // translation search; an inconsistent one is unknown.
@@ -96,16 +99,118 @@ pub(crate) fn forward_check() -> Report {
                         nat: true,
                         observation: false,
                     })?;
-                    check_forward_docker_targets_with(
+                    if let Some(detail) = check_forward_docker_targets_with(
                         plan,
                         docker,
                         |mapping| verify_forward_nat(mapping, &captured),
                         ForwardDrift::Publication,
+                    )? {
+                        return Ok(Some(detail));
+                    }
+                    served.replace(published_services(
+                        plan,
+                        docker,
+                        &captured,
+                        manyfw_linux::link_dumps,
+                    )?);
+                    check_published_ports(
+                        plan,
+                        docker,
+                        &captured,
+                        manyfw_linux::link_dumps,
+                        (
+                            manyfw_linux::local_addresses(),
+                            manyfw_linux::local_delivery(),
+                        ),
+                        &manyfw_linux::route_dump,
                     )
                 },
             )
         },
-    )
+    );
+    report.details.extend(served.into_inner());
+    report
+}
+
+/// [`manyfw_core::backend::published_services`] of `plan` on the live state.
+fn published_services(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    captured: &manyfw_linux::CapturedFirewall,
+    links: impl FnOnce() -> LiveLinks,
+) -> TxResult<Vec<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    if !manyfw_core::backend::has_published_operations(&operations) {
+        return Ok(Vec::new());
+    }
+    let (verified, _) = super::verified_published_dnats(&operations, captured, links)?;
+    Ok(manyfw_core::backend::published_services(
+        &operations,
+        &verified,
+        docker,
+    ))
+}
+
+/// The `host:published` ports of `plan` on the live state: nothing but
+/// Docker translates them, nothing foreign stops them, and whoever Docker
+/// translates them to is a container.
+pub(super) fn check_published_ports(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    captured: &manyfw_linux::CapturedFirewall,
+    links: impl FnOnce() -> LiveLinks,
+    (sources, delivery): (
+        manyfw_core::backend::LocalSources,
+        manyfw_core::backend::LocalSources,
+    ),
+    routes: LiveRoutes<'_>,
+) -> TxResult<Option<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    if !manyfw_core::backend::has_published_operations(&operations) {
+        return Ok(None);
+    }
+    if let Some(detail) = super::check_published_uplinks(&operations, routes)? {
+        return Ok(Some(detail));
+    }
+    let links = links();
+    let (verified, unverified) =
+        super::verified_published_dnats(&operations, captured, || links.clone())?;
+    // The published forwards, and the exemption their analysis reads which
+    // ingress is the containers' from.
+    let forwards = operations
+        .iter()
+        .filter(|operation| {
+            manyfw_core::backend::is_published_forward(operation)
+                || matches!(
+                    operation,
+                    manyfw_core::backend::PlanOperation::ForwardIngressExemption { .. }
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let listing = captured.listing().map_err(super::capture_error)?;
+    if let Err(error) = super::validate_foreign_rules_with_delivery(
+        &listing,
+        &forwards,
+        &captured.legacy(),
+        &captured.dumps(),
+        Some(sources),
+        Some(delivery),
+        &verified,
+    ) {
+        return Ok(Some(
+            super::with_unverified_reasons(error, &unverified).to_string(),
+        ));
+    }
+    super::published_target_drift(&operations, docker, captured, || links)
 }
 
 /// Every binding the confirmed plan's FORWARD state depends on (#65
@@ -120,9 +225,10 @@ fn check_forward_bindings(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
+    routes: LiveRoutes<'_>,
     publications: impl FnOnce(&manyfw_core::docker::DockerDiscoveryResult) -> TxResult<Option<String>>,
 ) -> TxResult<Option<String>> {
-    if let Some(detail) = check_forward_exemptions_in(plan, source, docker, links)? {
+    if let Some(detail) = check_forward_exemptions_in(plan, source, docker, links, routes)? {
         return Ok(Some(detail));
     }
     if let Some(detail) = check_allow_bridges(plan, docker, links)? {
@@ -148,6 +254,7 @@ pub(super) fn check_forward_bindings_for_tests(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
+    routes: LiveRoutes<'_>,
 ) -> TxResult<Option<String>> {
     check_forward_bindings(
         plan,
@@ -155,6 +262,7 @@ pub(super) fn check_forward_bindings_for_tests(
         docker,
         links,
         delivery,
+        routes,
         |_| Ok(None),
     )
 }

@@ -207,6 +207,7 @@ pub fn verify_nft_capabilities_for(
         output,
         nat,
         docker_sources,
+        published: false,
     })?;
     Ok(())
 }

@@ -22,6 +22,7 @@
 
 use crate::nft_apply::{
     UNVERIFIED_NAT_SHAPE, allow_nat_mapping, describe_nat_mapping, drop_nat_mapping,
+    verify_docker_dnat_candidates,
 };
 use manyfw_core::NormalizedPolicy;
 use manyfw_core::Selector;
@@ -277,12 +278,34 @@ pub(crate) fn enrich_docker_nat(
 ) -> ObservationSnapshot {
     let observed = snapshot.docker();
     let docker = locate_publication_targets(observed.clone(), captured);
+    // `host:published` and `docker:*` name no container: every translation
+    // of Docker's shape in the capture is verified, as admission does. One
+    // that cannot be read or verified is left to the analysis, which refuses
+    // what it may affect.
+    let mut published = if v2_probe && reads_published(policy) {
+        let host = snapshot.host();
+        verify_docker_dnat_candidates(
+            captured,
+            |_| true,
+            || {
+                Ok((
+                    host.interfaces.records.clone(),
+                    host.addresses.records.clone(),
+                ))
+            },
+        )
+        .map(|(verified, _)| verified)
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !docker
         .containers
         .iter()
         .flat_map(|container| &container.observed_endpoints)
         .any(is_tentative)
     {
+        record_verified(backend, published);
         return if docker == observed {
             snapshot.clone()
         } else {
@@ -398,12 +421,31 @@ pub(crate) fn enrich_docker_nat(
             None => {}
         }
     }
-    if v2_probe && !verified.is_empty() {
-        if let Some(ruleset) = backend.observation.ruleset.as_mut() {
-            ruleset.verified_dnat = verified;
-        }
+    published.retain(|identity| !verified.contains(identity));
+    if v2_probe {
+        verified.extend(published);
+        record_verified(backend, verified);
     }
     ObservationSnapshot::compose(enriched, snapshot.host())
+}
+
+/// Whether a rule of `policy` admits connections Docker translates without
+/// naming its containers.
+fn reads_published(policy: &NormalizedPolicy) -> bool {
+    policy.rules.iter().any(|rule| {
+        manyfw_core::is_host_published(&rule.destination)
+            || manyfw_core::is_any_container(&rule.source)
+    })
+}
+
+/// The verified DNAT rules, as the backend observation carries them.
+fn record_verified(backend: &mut BackendCapabilityObservation, verified: Vec<VerifiedDnat>) {
+    if verified.is_empty() {
+        return;
+    }
+    if let Some(ruleset) = backend.observation.ruleset.as_mut() {
+        ruleset.verified_dnat = verified;
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use std::net::IpAddr;
 
 mod docker_source;
 mod namespace;
+mod published;
 pub use docker_source::{
     DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS,
     DOCKER_SOURCE_RENEW_THRESHOLD_SECS, DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS,
@@ -27,6 +28,13 @@ pub use docker_source::{
 };
 pub use namespace::docker_drop_drift;
 pub(crate) use namespace::{NetworkNamespace, network_namespace};
+pub use published::{
+    DEFAULT_DOCKER_BRIDGE, DOCKER_BRIDGE_PATTERNS, container_ingress_drift,
+    default_route_interfaces, docker_star_excluded_sources, has_published_operations,
+    is_published_forward, matches_docker_bridge_pattern, plan_container_ingress, port_in,
+    published_every_address, published_services, published_target_refusal, published_uplink_drift,
+    publishes_port,
+};
 mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
@@ -671,6 +679,13 @@ pub enum PlanOperation {
         /// exempted on its name alone. Empty when only `lo` is exempted.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bridge_links: Vec<BridgeLink>,
+        /// Docker's bridges are admitted by name form
+        /// ([`DOCKER_BRIDGE_PATTERNS`], links of kind `bridge`), besides the
+        /// exact `interfaces`, so a network created later is covered and no
+        /// link index is bound. `false` in older records, which name every
+        /// bridge and its index.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        docker_bridges: bool,
     },
     /// A schema v2 `[[nat]]` entry (ADR-0007 4.7, #65 stage 4): rules of
     /// ManyFW's own `dstnat` (prerouting, priority -110) or `srcnat`
@@ -1386,7 +1401,8 @@ enum Covers {
 }
 
 /// Whether FORWARD `operation` matches the publication's translated
-/// traffic: a Docker rule for that exact publication, or a `cidr:`/`zone:`
+/// traffic: a `host:published` rule whose ports admit its host port (no
+/// loopback publication), a Docker rule for that exact publication, or a `cidr:`/`zone:`
 /// rule whose networks hold a container address, whose protocol and ports
 /// admit the container port, and whose output interfaces (if any) include
 /// the container's bridge (`bridges`; `None` when unresolved).
@@ -1420,6 +1436,14 @@ fn rule_covers_publication(
     };
     if *rule_family != family || *rule_protocol != protocol {
         return Covers::No;
+    }
+    if crate::is_host_published(destination) {
+        let loopback = host_address.is_some_and(|address| address.is_loopback());
+        return if !loopback && published::port_in(ports, host_port) {
+            Covers::Yes
+        } else {
+            Covers::No
+        };
     }
     // A rule that excludes the container's bridge as output interface (a
     // `docker:` source's, #65 stage 5) never reaches it; with the bridge
@@ -1914,11 +1938,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // counts as an anonymous identity of its own. A policy that consumes no
     // Docker evidence at all skips the gates (#65 stage 6; owner decision
     // 2026-12-09, tiers 1 and 2).
-    let docker_sources = input
-        .policy
-        .rules
-        .iter()
-        .any(|rule| matches!(rule.source, Selector::Docker(_)));
+    let docker_sources = input.policy.rules.iter().any(|rule| {
+        matches!(rule.source, Selector::Docker(_)) && !crate::is_any_container(&rule.source)
+    });
     if policy_needs_docker
         && !(if docker_sources {
             docker_snapshot.completeness == crate::docker::Completeness::Complete
@@ -2166,11 +2188,39 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(detail);
             continue;
         }
+        if let Some(detail) = intent_rule_refusal(&input.policy, rule, &host_snapshot) {
+            reasons.push(BlockReason::Unknown {
+                detail: detail.clone(),
+            });
+            unknowns.push(detail);
+            continue;
+        }
+        // `docker:*`: any container, by the bridge it arrives from.
+        let container_ingress = if crate::is_any_container(&rule.source) {
+            match plan_container_ingress(&docker_snapshot, &host_snapshot) {
+                Ok(exact) => Some(exact),
+                Err(reason) => {
+                    let detail = format!(
+                        "rule {}: its docker:* source cannot be planned: {reason}",
+                        rule.id
+                    );
+                    reasons.push(BlockReason::Unknown {
+                        detail: detail.clone(),
+                    });
+                    unknowns.push(detail);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         // Schema v2 `docker:` source (ADR-0007 4.6, #65 stage 5): allow
         // only, never to a `docker:` destination, matched through the owned
         // set of each family its planned networks have.
         let mut source_sets = std::collections::BTreeMap::<AddressFamily, DockerSourceSet>::new();
-        if let Selector::Docker(selector) = &rule.source {
+        let identity_source =
+            matches!(rule.source, Selector::Docker(_)) && container_ingress.is_none();
+        if let (Selector::Docker(selector), true) = (&rule.source, identity_source) {
             let planned = match v2_docker_source_refusal(rule) {
                 Some(detail) => Err(detail),
                 None => host_links(&host_snapshot)
@@ -2225,6 +2275,26 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 });
                 unknowns.push(detail);
                 Vec::new()
+            }
+            // `host:published`: the host port whoever serves it, so both the
+            // traffic delivered here (a host program, docker-proxy) and the
+            // forwarded connections Docker's DNAT makes of it. Containers'
+            // forwarded traffic is admitted by the FORWARD default's
+            // exemption already.
+            destination if v2 && crate::is_host_published(destination) => {
+                rule_families(&input.policy, rule)
+                    .into_iter()
+                    .flat_map(|family| {
+                        let paths: &[PacketPath] = if container_ingress.is_some() {
+                            &[PacketPath::Input]
+                        } else {
+                            &[PacketPath::Input, PacketPath::Forward]
+                        };
+                        paths
+                            .iter()
+                            .map(move |path| (family, *path, None, None, None, None, Vec::new()))
+                    })
+                    .collect()
             }
             Selector::Host(selector) if selector.starts_with("local-address:") => {
                 let address = selector
@@ -2378,7 +2448,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         }
         let mut planned_paths = paths.into_iter().zip(destinations).collect::<Vec<_>>();
         // A `docker:` source is planned for the families its networks have.
-        if matches!(rule.source, Selector::Docker(_)) {
+        if identity_source {
             planned_paths.retain(|((family, ..), _)| source_sets.contains_key(family));
             if planned_paths.is_empty() {
                 let detail = format!(
@@ -2598,7 +2668,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     }
                 }
             }
-            if uses_nat {
+            // A published FORWARD allow matches `ct status dnat` and the
+            // original destination port.
+            let published_forward =
+                path == PacketPath::Forward && crate::is_host_published(&rule.destination);
+            if uses_nat || published_forward {
                 require_capability(
                     &mut reasons,
                     &mut unknowns,
@@ -2609,6 +2683,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             if rule.uses_interface_selector(&input.policy)
                 || !destination_interfaces.is_empty()
                 || source_set.is_some()
+                || container_ingress.is_some()
             {
                 require_capability(
                     &mut reasons,
@@ -2670,18 +2745,46 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             // subnets besides its set (ADR-0007 4.6): the set only narrows
             // what the plan admits, and the conflict analysis reads these
             // matches, a superset of every element docker-sync may add.
-            let (source_interfaces, source_subnets) = match &source_set {
-                Some(set) => (
+            let (source_interfaces, source_subnets) = match (&source_set, &container_ingress) {
+                (Some(set), _) => (
                     set.bridges()
                         .into_iter()
                         .map(InterfaceSelector::Exact)
                         .collect::<Vec<_>>(),
                     set.subnets(),
                 ),
-                None => (
-                    rule_source_interfaces(&input.policy, &rule.source),
-                    rule_source_subnets(&input.policy, &rule.source, family),
+                (None, Some(exact)) => (
+                    exact
+                        .iter()
+                        .cloned()
+                        .map(InterfaceSelector::Exact)
+                        .chain(
+                            DOCKER_BRIDGE_PATTERNS
+                                .iter()
+                                .map(|pattern| InterfaceSelector::Glob((*pattern).to_owned())),
+                        )
+                        .collect(),
+                    Vec::new(),
                 ),
+                (None, None) => {
+                    let interfaces = rule_source_interfaces(&input.policy, &rule.source);
+                    let mut subnets = rule_source_subnets(&input.policy, &rule.source, family);
+                    if crate::is_host_published(&rule.destination) {
+                        let everyone = subnets.iter().any(|network| network.prefix_len() == 0);
+                        // A source open to the internet with no narrower
+                        // address is marked by the family's `/0` (see
+                        // `published_every_address`); a private one by none.
+                        if (everyone || (subnets.is_empty() && !interfaces.is_empty()))
+                            && published::public_source(&input.policy, rule, &host_snapshot)
+                                .is_some()
+                        {
+                            subnets = vec![every_network(family)];
+                        } else if everyone {
+                            subnets.clear();
+                        }
+                    }
+                    (interfaces, subnets)
+                }
             };
             if !excluded_source_interfaces.is_empty()
                 && !source_interfaces.is_empty()
@@ -3158,6 +3261,16 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     foreign_ruleset.local_sources = Some(sources);
     // What this host delivers locally, by the rule Apply applies live.
     foreign_ruleset.local_delivery = Some(planning_local_delivery.clone());
+    let verified_dnat = foreign_ruleset.verified_dnat.clone();
+    // Every translation of a published port must reach a container.
+    if let Some(detail) = published_target_refusal(
+        &operations,
+        &foreign_ruleset.verified_dnat,
+        &docker_snapshot,
+    ) {
+        unknowns.push(detail.clone());
+        reasons.push(BlockReason::Unknown { detail });
+    }
     let conflict_analysis = analyze_foreign_state(
         &operations,
         &backend.observation.rules,
@@ -3316,6 +3429,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         explanations.push(MANAGED_NAT_EXPLANATION.into());
         explanations.extend(operations.iter().filter_map(translation_summary));
     }
+    explanations.extend(published::explanations(&operations, &verified_dnat));
+    explanations.extend(published_services(
+        &operations,
+        &verified_dnat,
+        &docker_snapshot,
+    ));
     let source_sets = docker_source_sets(&operations);
     if !source_sets.is_empty() {
         explanations.push(MANAGED_DOCKER_SOURCE_EXPLANATION.into());
@@ -3379,6 +3498,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     let mut nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
     nat_warnings.extend(kept_port_warnings(&operations));
     let mut input_warnings = input_default_warnings(&operations, &host_snapshot);
+    input_warnings.extend(published::exposure_warnings(&input.policy, &host_snapshot));
     if policy_consumes_docker_evidence(&input.policy) {
         input_warnings.extend(host_network_notice(&docker_snapshot));
     }
@@ -3889,6 +4009,15 @@ fn rule_source_interfaces(policy: &NormalizedPolicy, source: &Selector) -> Vec<I
     }
 }
 
+/// Every address of `family`.
+fn every_network(family: AddressFamily) -> ipnet::IpNet {
+    let address = match family {
+        AddressFamily::Ipv4 => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        AddressFamily::Ipv6 => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    ipnet::IpNet::new(address, 0).expect("a /0 is a valid prefix")
+}
+
 fn rule_source_subnets(
     policy: &NormalizedPolicy,
     source: &Selector,
@@ -4126,8 +4255,20 @@ fn plan_v2_chain_state(
     unknowns: &mut Vec<String>,
 ) {
     if policy.default_action == Action::Deny {
-        match forward_exemption_interfaces(docker, host) {
-            Ok(bridge_links) => {
+        // With Docker's networks observed the exemption admits bridges by
+        // name form; a host without Docker exempts `lo` alone.
+        let networks_complete = docker
+            .networks
+            .as_ref()
+            .is_some_and(|networks| networks.outcome == docker::CollectionOutcome::Complete);
+        let ingress = if networks_complete {
+            plan_container_ingress(docker, host).map(|exact| (exact, true))
+        } else {
+            forward_exemption_interfaces(docker, host)
+                .map(|links| (links.into_iter().map(|link| link.name).collect(), false))
+        };
+        match ingress {
+            Ok((exact, docker_bridges)) => {
                 // The default closes every observed publication and lists
                 // them (`publication_closures`), so it needs the
                 // publications observed completely, `docker:` selector or
@@ -4182,10 +4323,7 @@ fn plan_v2_chain_state(
                         hook: Hook::Forward,
                     }),
                 }
-                let mut interfaces = bridge_links
-                    .iter()
-                    .map(|link| link.name.clone())
-                    .collect::<Vec<_>>();
+                let mut interfaces = exact.clone();
                 interfaces.push("lo".into());
                 interfaces.sort();
                 interfaces.dedup();
@@ -4220,7 +4358,8 @@ fn plan_v2_chain_state(
                         family,
                         interfaces: interfaces.clone(),
                         managed_resource: managed_resource.clone(),
-                        bridge_links: bridge_links.clone(),
+                        bridge_links: Vec::new(),
+                        docker_bridges,
                     });
                     operations.push(PlanOperation::SetManagedDefault {
                         action: Action::Deny,
@@ -5112,6 +5251,9 @@ fn v2_schema_shape(source: &Selector, destination: &Selector) -> Option<&'static
     match (source, destination) {
         (Selector::Host(_), _) => Some("a host: source (locally generated traffic, OUTPUT)"),
         (Selector::Docker(_), _) => Some("a docker: source"),
+        (_, destination) if crate::is_host_published(destination) => {
+            Some("a host:published destination")
+        }
         (_, Selector::Any) => Some("an any destination"),
         (Selector::Any, _) => Some("an any source"),
         (_, Selector::Zone(_)) => Some("a zone: destination"),
@@ -5338,7 +5480,8 @@ pub fn docker_source_shape_violation(operation: &PlanOperation) -> Option<String
     else {
         return None;
     };
-    let Selector::Docker(selector) = source else {
+    // `docker:*` names no identity: it carries no set, like any other source.
+    let (false, Selector::Docker(selector)) = (crate::is_any_container(source), source) else {
         return if source_set.is_some() {
             Some(format!(
                 "rule {rule_id}: only a docker: source carries an owned source set"
@@ -5537,6 +5680,7 @@ fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<S
         .find_map(|selector| match selector {
             Selector::Host(id)
                 if id != crate::policy_v2::HOST_SELF
+                    && id != crate::policy_v2::HOST_PUBLISHED
                     && !id.starts_with(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX) =>
             {
                 Some(format!(
@@ -5558,6 +5702,37 @@ fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<S
 /// bridges. A deny would also miss the container's publications, which this
 /// host reaches through `lo`, accepted before the chain's rules.
 pub(crate) const OUTPUT_DOCKER_REFUSAL: &str = "it would match the containers' current addresses, which a recreated container does not keep and another container on the same network may reuse, and a confirmed exception would not be revoked when that happens; for an intentional network-wide output rule, use a cidr: destination naming the Docker network's subnet instead";
+
+/// Why a `host:published` or `docker:*` rule cannot be planned whatever the
+/// ruleset holds: its shape (validation's, repeated for a hand-built input),
+/// its source, or ports a source open to the internet may not be given.
+fn intent_rule_refusal(
+    policy: &NormalizedPolicy,
+    rule: &crate::Rule,
+    host: &crate::host::HostNetworkObservation,
+) -> Option<String> {
+    if policy.version != 2 {
+        return None;
+    }
+    if let Some(detail) = crate::policy_v2::intent_shape_refusal(rule) {
+        return Some(detail);
+    }
+    if !crate::is_host_published(&rule.destination) {
+        return None;
+    }
+    if let Some(reason) = crate::policy_v2::published_source_refusal(&rule.source, &policy.zones) {
+        return Some(format!("rule {}: {reason}", rule.id));
+    }
+    if crate::listed_ports_only(&rule.ports) {
+        return None;
+    }
+    published::public_source(policy, rule, host).map(|reason| {
+        format!(
+            "rule {}: {reason}, so it is open to the internet and host:published accepts only individually listed ports from it (no port_scope = \"any\", no ranges); list the ports, or name the sources' private subnets",
+            rule.id
+        )
+    })
+}
 
 /// The OUTPUT paths of a schema v2 rule with a `host:` source (ADR-0007
 /// 4.4, #65 stage 3): locally generated traffic, one operation per family

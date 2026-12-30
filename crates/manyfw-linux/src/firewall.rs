@@ -385,6 +385,7 @@ pub fn docker_dnat_identity(
             container_port: mapping.container_port,
             local_only,
             excluded_ingress,
+            bridge: None,
         })
     };
     let rule_target = |rule: &serde_json::Value| -> Option<IpAddr> {
@@ -1787,6 +1788,118 @@ fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
     }
     let address = address.parse::<std::net::Ipv4Addr>().ok()?;
     Some((IpAddr::V4(address), port.parse().ok()?))
+}
+
+/// Every destination NAT of Docker's shape in `captured`'s Docker chains
+/// (`iptables-save`'s nat `DOCKER` chain and the native `docker-bridges`
+/// table), as the mapping that would verify it. Only candidates: each is
+/// accepted only when [`verify_docker_nat_captured`] verifies it. Docker is
+/// not asked, so a rule's target is not known to be a container's.
+pub fn docker_dnat_candidates(
+    captured: &CapturedFirewall,
+) -> Result<Vec<DockerNatMapping>, FirewallObservationError> {
+    let mut candidates = Vec::new();
+    let mut add = |protocol: Option<&str>,
+                   host_address: Option<IpAddr>,
+                   host_port: Option<u16>,
+                   target: Option<(IpAddr, u16)>,
+                   excluded: Vec<String>| {
+        let protocol = match protocol {
+            Some("tcp") => TransportProtocol::Tcp,
+            Some("udp") => TransportProtocol::Udp,
+            _ => return,
+        };
+        let (Some(host_port), Some((target, container_port))) = (host_port, target) else {
+            return;
+        };
+        let mapping = DockerNatMapping {
+            own_bridge: match excluded.as_slice() {
+                [bridge] => Some(bridge.clone()),
+                _ => None,
+            },
+            host_address: host_address.filter(|address| !address.is_unspecified()),
+            host_port,
+            protocol,
+            container_port,
+            source_subnets: Vec::new(),
+            targets: vec![target],
+        };
+        if !candidates.contains(&mapping) {
+            candidates.push(mapping);
+        }
+    };
+    for program in ["iptables-save", "ip6tables-save"] {
+        let saved = nat_dump(captured, program)?;
+        let mut table = "nat";
+        for line in saved.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix('*') {
+                table = name;
+                continue;
+            }
+            let tokens = strip_save_counters(line)
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            if table != "nat" || tokens.get(..2) != Some(&["-A", "DOCKER"][..]) {
+                continue;
+            }
+            let value = |flag: &str| {
+                tokens
+                    .windows(2)
+                    .find(|pair| pair[0] == flag)
+                    .map(|pair| pair[1])
+            };
+            add(
+                value("-p"),
+                value("-d")
+                    .and_then(|address| address.parse::<ipnet::IpNet>().ok())
+                    .map(|network| network.addr()),
+                value("--dport").and_then(|port| port.parse().ok()),
+                value("--to-destination").and_then(parse_nat_target),
+                iptables_excluded_ingress(line),
+            );
+        }
+    }
+    let listing = captured.listing()?;
+    for rule in listing
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("rule"))
+        .filter(|rule| rule["table"].as_str() == Some("docker-bridges"))
+    {
+        let expressions = rule["expr"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let payload = |field: &str| {
+            expressions.iter().find_map(|expression| {
+                let matcher = expression.get("match")?;
+                (matcher.pointer("/left/payload/field")?.as_str() == Some(field)).then(|| {
+                    (
+                        matcher
+                            .pointer("/left/payload/protocol")
+                            .and_then(serde_json::Value::as_str),
+                        matcher.get("right"),
+                    )
+                })
+            })
+        };
+        let dport = payload("dport");
+        let daddr = payload("daddr");
+        let target = expressions.iter().find_map(|expression| {
+            let dnat = expression.get("dnat")?;
+            Some((
+                dnat.get("addr")?.as_str()?.parse::<IpAddr>().ok()?,
+                u16::try_from(dnat.get("port")?.as_u64()?).ok()?,
+            ))
+        });
+        add(
+            dport.and_then(|(protocol, _)| protocol),
+            daddr.and_then(|(_, right)| right?.as_str()?.parse::<IpAddr>().ok()),
+            dport.and_then(|(_, right)| u16::try_from(right?.as_u64()?).ok()),
+            target,
+            nft_excluded_ingress(rule),
+        );
+    }
+    Ok(candidates)
 }
 
 /// The verified DNAT occurrences located in one listing: native rules by

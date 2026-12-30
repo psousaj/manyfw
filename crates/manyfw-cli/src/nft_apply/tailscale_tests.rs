@@ -230,6 +230,13 @@ struct Host {
     /// Whether `app` and `data` are dual-stack, `web`'s addresses on both
     /// included ([`dual_stack`]).
     ipv6: bool,
+    /// Whether a network and a service publishing a new port have been
+    /// added since (see [`with_new_service`]).
+    shop: bool,
+    /// A further bridge link Docker does not list.
+    foreign_bridge: Option<&'static str>,
+    /// A web proxy publishing 80 and 443 (see [`public_proxy`]).
+    proxy: Option<&'static Container>,
 }
 
 /// The host as captured.
@@ -242,6 +249,9 @@ fn as_captured() -> Host {
         listing: None,
         app_link: (Some("bridge"), None),
         ipv6: false,
+        shop: false,
+        foreign_bridge: None,
+        proxy: None,
     }
 }
 
@@ -275,7 +285,11 @@ impl Host {
                 ("ip6tables", version("ip6tables")),
                 ("kernel", b"7.0.0".to_vec()),
                 ("ip -j address show", self.addresses()),
-                ("ip -j route show table local", local_routes(true)),
+                (
+                    "ip -j route get 127.0.0.1",
+                    br#"[{"type": "local", "dst": "127.0.0.1", "dev": "lo"}]"#.to_vec(),
+                ),
+                ("ip -j route show table local", self.local_routes_v4()),
                 ("ip -j -6 route show table local", self.local_routes_v6()),
             ]
             .into_iter()
@@ -288,6 +302,14 @@ impl Host {
 
     fn addresses(&self) -> Vec<u8> {
         let mut links: Value = serde_json::from_str(ADDRESSES).unwrap();
+        for (index, name, addresses) in self.added_links() {
+            links.as_array_mut().unwrap().push(serde_json::json!({
+                "ifindex": index, "ifname": name,
+                "addr_info": addresses.iter().map(|(address, length)| serde_json::json!(
+                    {"family": "inet", "local": address.to_string(), "prefixlen": length}
+                )).collect::<Vec<_>>(),
+            }));
+        }
         for link in links.as_array_mut().unwrap() {
             for (bridge, gateway, _) in BRIDGES_V6 {
                 if self.ipv6 && link["ifname"] == bridge {
@@ -316,8 +338,75 @@ impl Host {
         serde_json::to_vec(&routes).unwrap()
     }
 
+    /// The links that appeared since the capture.
+    fn added_links(&self) -> Vec<Link> {
+        let mut added = Vec::new();
+        if self.shop {
+            added.push((
+                7,
+                SHOP_BRIDGE.to_owned(),
+                vec![("172.20.0.1".parse().unwrap(), 16)],
+            ));
+        }
+        if let Some(name) = self.foreign_bridge {
+            added.push((8, name.to_owned(), vec![("10.99.0.1".parse().unwrap(), 24)]));
+        }
+        added
+    }
+
+    fn local_routes_v4(&self) -> Vec<u8> {
+        let mut routes: Value = serde_json::from_slice(&local_routes(true)).unwrap();
+        for (_, _, addresses) in self.added_links() {
+            for (address, _) in addresses {
+                routes
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"type": "local", "dst": address.to_string()}));
+            }
+        }
+        serde_json::to_vec(&routes).unwrap()
+    }
+
+    fn live_links(&self) -> LiveLinks {
+        let observation = self.observation();
+        Ok((
+            observation.interfaces.records,
+            observation.addresses.records,
+        ))
+    }
+
     fn observation(&self) -> HostNetworkObservation {
         let mut observation = host();
+        for (index, name, addresses) in self.added_links() {
+            observation.interfaces.records.push(NetworkInterface {
+                master: None,
+                index,
+                name: name.clone(),
+                administrative_state: InterfaceState::Up,
+                operational_state: InterfaceState::Up,
+                kind: Some("bridge".to_owned()),
+            });
+            for (address, length) in addresses {
+                observation.addresses.records.push(InterfaceAddress {
+                    interface_index: Some(index),
+                    interface_name: Some(name.clone()),
+                    address,
+                    prefix_length: Some(length),
+                    scope: AddressScope::Global,
+                });
+                observation.routes.records.push(NetworkRoute {
+                    family: IpFamily::Ipv4,
+                    destination: address,
+                    prefix_length: 32,
+                    gateway: None,
+                    interface_index: Some(index),
+                    interface_name: Some(name.clone()),
+                    table: Some(255),
+                    metric: None,
+                    route_type: RouteType::Local,
+                });
+            }
+        }
         for link in &mut observation.interfaces.records {
             if link.name == "tailscale0" {
                 link.kind = self.tunnel_kind.map(str::to_owned);
@@ -349,9 +438,13 @@ impl Host {
 
     fn docker(&self) -> DockerDiscoveryResult {
         if self.ipv6 {
-            docker_of(&[("app", "fd00:18::2"), ("data", "fd00:19::2")])
+            docker_with(
+                &[("app", "fd00:18::2"), ("data", "fd00:19::2")],
+                self.shop,
+                self.proxy,
+            )
         } else {
-            docker()
+            docker_with(&[], self.shop, self.proxy)
         }
     }
 
@@ -380,6 +473,10 @@ impl Host {
             crate::bound_transaction_plan(&bundle, &binding, "mfw-co".into(), "fp".into(), 60)
                 .unwrap();
         plan.validate_for_execution().unwrap();
+        // What Apply loads is read back and restorable.
+        let listing = super::tests_v2::listed(&plan);
+        NftBackend::verify_interrupted_plan(&plan, &listing).unwrap();
+        validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
 
         self.admit_live(&plan).unwrap();
         self.admit_restore(&plan, &self.captured()).unwrap();
@@ -427,7 +524,7 @@ impl Host {
             &captured.dumps(),
             Some(sources),
             Some(delivery),
-            &verified_on(&operations, &captured),
+            &verified_on(&operations, &captured, self.live_links()),
         )
         .map_err(|error| error.to_string())
     }
@@ -448,10 +545,12 @@ impl Host {
             &captured.dumps(),
             Some(sources),
             Some(delivery),
-            &verified_on(&operations, captured),
+            &verified_on(&operations, captured, self.live_links()),
         )
         .map_err(|error| error.to_string())?;
-        assert!(shadowed.is_empty(), "{shadowed:?}");
+        if !shadowed.is_empty() {
+            return Err(format!("{shadowed:?}"));
+        }
         Ok(())
     }
 
@@ -500,10 +599,11 @@ fn operations_of(plan: &TransactionPlan) -> Vec<PlanOperation> {
 fn verified_on(
     operations: &[PlanOperation],
     captured: &CapturedFirewall,
+    links: LiveLinks,
 ) -> Vec<manyfw_core::backend::VerifiedDnat> {
     let mappings: Vec<manyfw_linux::DockerNatMapping> =
         operations.iter().filter_map(allow_nat_mapping).collect();
-    let (verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
+    let (mut verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
         manyfw_linux::verify_docker_nat_captured(mapping, captured)
     })
     .unwrap();
@@ -512,6 +612,14 @@ fn verified_on(
         .as_array()
         .is_some_and(|entries| !entries.is_empty());
     assert!(!loaded || unverified.is_empty(), "{unverified:?}");
+    // What of a published port cannot be verified is left to the analysis.
+    if loaded {
+        verified.extend(
+            verified_published_dnats(operations, captured, || links)
+                .unwrap()
+                .0,
+        );
+    }
     verified
 }
 
@@ -608,15 +716,21 @@ const CONTAINERS: [Container; 4] = [
     ("agent", &[("app", "172.18.0.4")], &[]),
 ];
 
-fn docker() -> DockerDiscoveryResult {
-    docker_of(&[])
-}
+/// The service of [`with_new_service`], on a network of its own.
+const SHOP: Container = ("shop", &[("shop", "172.20.0.2")], &[("0.0.0.0", 8301, 80)]);
+const SHOP_BRIDGE: &str = "br-2a3b4c5d6e7f";
 
-/// [`CONTAINERS`], `web` also holding `web_v6` `(network, address)`, on
-/// networks then dual-stack.
-fn docker_of(web_v6: &[(&str, &str)]) -> DockerDiscoveryResult {
+/// [`CONTAINERS`] (with [`SHOP`] when `shop`), `web` also holding `web_v6`
+/// `(network, address)`, on networks then dual-stack.
+fn docker_with(
+    web_v6: &[(&str, &str)],
+    shop: bool,
+    proxy: Option<&Container>,
+) -> DockerDiscoveryResult {
     let containers = CONTAINERS
         .iter()
+        .chain(shop.then_some(&SHOP))
+        .chain(proxy)
         .enumerate()
         .map(|(index, (name, attachments, published))| {
             let addresses: Vec<ContainerAddressRecord> = attachments
@@ -669,11 +783,19 @@ fn docker_of(web_v6: &[(&str, &str)]) -> DockerDiscoveryResult {
             .map(|(subnet, gateway)| (Some(subnet.into()), Some(gateway.into())))
             .collect(),
     };
-    let networks = vec![
+    let mut networks = vec![
         network("bridge", "f0f0f0f0f0f0", "172.17.0.0/16", "172.17.0.1"),
         network("app", "0a1b2c3d4e5f", "172.18.0.0/16", "172.18.0.1"),
         network("data", "1a2b3c4d5e6f", "172.19.0.0/16", "172.19.0.1"),
     ];
+    if shop {
+        networks.push(network(
+            "shop",
+            "2a3b4c5d6e7f",
+            "172.20.0.0/16",
+            "172.20.0.1",
+        ));
+    }
     DockerDiscovery::new(Engine(containers, networks), Now).collect()
 }
 
@@ -913,6 +1035,157 @@ fn dual_stack() -> Host {
     }
 }
 
+/// A web proxy on `app`, and the same one recreated on `data`, dual-stack.
+const PROXY: Container = (
+    "proxy",
+    &[("app", "172.18.0.5"), ("app", "fd00:18::5")],
+    &PROXY_PORTS,
+);
+const PROXY_RECREATED: Container = (
+    "proxy",
+    &[("data", "172.19.0.5"), ("data", "fd00:19::5")],
+    &PROXY_PORTS,
+);
+const PROXY_PORTS: [(&str, u16, u16); 4] = [
+    ("0.0.0.0", 80, 80),
+    ("::", 80, 80),
+    ("0.0.0.0", 443, 443),
+    ("::", 443, 443),
+];
+
+/// [`dual_stack`] with a proxy publishing 80 and 443 in both families, as
+/// Docker writes `web`'s rules: the accept and the translation.
+fn public_proxy(recreated: bool) -> Host {
+    let base = dual_stack();
+    let (proxy, bridge, v4_address, v6_address) = if recreated {
+        (&PROXY_RECREATED, DATA_BRIDGE, "172.19.0.5", "fd00:19::5")
+    } else {
+        (&PROXY, APP_BRIDGE, "172.18.0.5", "fd00:18::5")
+    };
+    let after = |save: &str, mark: &str, rules: String| {
+        let at = save.find(mark).unwrap() + mark.len();
+        format!("{}{rules}{}", &save[..at], &save[at..])
+    };
+    let translations = |target: &str| {
+        [80, 443]
+            .map(|port| {
+                format!("[0:0] -A DOCKER ! -i {bridge} -p tcp -m tcp --dport {port} -j DNAT --to-destination {target}:{port}\n")
+            })
+            .concat()
+    };
+    let accepts = [80, 443]
+        .map(|port| {
+            format!("[0:0] -A DOCKER -d {v4_address}/32 ! -i {bridge} -o {bridge} -p tcp -m tcp --dport {port} -j ACCEPT\n")
+        })
+        .concat();
+    let v4 = after(
+        &base.v4,
+        "--to-destination 172.17.0.2:8203\n",
+        translations(v4_address),
+    );
+    let v4 = after(&v4, "--dport 8203 -j ACCEPT\n", accepts);
+    let v6 = after(
+        &base.v6,
+        "--to-destination [fd00:18::2]:8201\n",
+        translations(&format!("[{v6_address}]")),
+    );
+    let mut listing = base.listing.clone().unwrap();
+    let entries = listing["nftables"].as_array_mut().unwrap();
+    let mut handle = 2000;
+    for (family, table, port_of_model) in [
+        ("ip", "filter", 8203),
+        ("ip", "nat", 8203),
+        ("ip6", "nat", 8201),
+    ] {
+        let at = entries
+            .iter()
+            .position(|entry| {
+                entry["rule"]["family"] == family
+                    && entry["rule"]["table"] == table
+                    && entry["rule"]["chain"] == "DOCKER"
+                    && entry.to_string().contains(&port_of_model.to_string())
+            })
+            .unwrap();
+        let model = entries[at].to_string();
+        for (offset, port) in [80, 443].into_iter().enumerate() {
+            let text = model
+                .replace(&port_of_model.to_string(), &port.to_string())
+                .replace("172.17.0.2", v4_address)
+                .replace("docker0", bridge)
+                .replace(APP_BRIDGE, bridge);
+            let mut rule: Value = serde_json::from_str(&text).unwrap();
+            rule["rule"]["handle"] = handle.into();
+            handle += 1;
+            entries.insert(at + 1 + offset, rule);
+        }
+    }
+    Host {
+        v4,
+        v6,
+        listing: Some(listing),
+        proxy: Some(proxy),
+        ..base
+    }
+}
+
+/// 80 and 443 open to everyone, beside the intent policy.
+const PUBLIC_WEB: &str = r#"
+[[rules]]
+id = "public-web"
+source = "any"
+destination = "host:published"
+protocol = "tcp"
+ports = [80, 443]
+action = "allow"
+priority = 25
+"#;
+
+/// A public proxy is admitted in both families, the plan names the ports the
+/// internet reaches, and the container recreated on another network with
+/// other addresses is not drift.
+#[test]
+fn a_public_proxy_survives_a_container_change_in_both_families() {
+    let text = format!("{INTENT}{PUBLIC_WEB}");
+    let host = public_proxy(false);
+    host.admit(&text);
+    let (bundle, plan) = host.reviewed(&text);
+    let warning = "rule public-web: tcp port(s) 80, 443 (source any) are reachable from the internet, whoever serves them now or later";
+    assert!(
+        bundle
+            .plan
+            .input_warnings
+            .iter()
+            .any(|w| w.starts_with(warning)),
+        "{:?}",
+        bundle.plan.input_warnings
+    );
+    assert!(
+        crate::bundle_review_lines(&bundle, &[])
+            .iter()
+            .any(|w| w.contains(warning))
+    );
+    for port in [80, 443] {
+        let families = bundle
+            .plan
+            .forward_default_closures
+            .iter()
+            .filter(|closure| closure.host_port == port)
+            .map(|closure| {
+                assert!(
+                    closure.allowed_by.contains(&"public-web".to_owned()),
+                    "{closure:?}"
+                );
+                closure.family
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(families.len(), 2, "{port}: {families:?}");
+    }
+    assert_eq!(host.later_checks(&plan), Vec::<String>::new());
+    let recreated = public_proxy(true);
+    assert_eq!(recreated.later_checks(&plan), Vec::<String>::new());
+    recreated.admit(&text);
+}
+
 /// The IPv6 publication of a container on two networks is narrowed to the
 /// address its `ip6` DNAT names, from planning to Apply's revalidations.
 #[test]
@@ -984,7 +1257,10 @@ fn a_publication_on_several_networks_is_the_address_its_dnat_names() {
             .map(|candidate| candidate.address.to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(addresses(&docker()), ["172.18.0.2", "172.19.0.2"]);
+    assert_eq!(
+        addresses(&docker_with(&[], false, None)),
+        ["172.18.0.2", "172.19.0.2"]
+    );
     assert_eq!(addresses(&as_captured().live_docker()), ["172.18.0.2"]);
     // The container's attachments are not publications: they stay.
     assert_eq!(web(&as_captured().live_docker()).addresses.len(), 2);
@@ -1199,4 +1475,888 @@ fn the_boot_restore_judges_a_bridge_zone_by_what_it_observes() {
         ..no_links
     };
     empty.admit_restore(&plan, &empty.captured()).unwrap();
+}
+
+/// A policy of intent: the tailnet reaches this host and whatever is
+/// published on it, and containers reach this host's SSH and database port.
+/// It names no container, network, bridge, subnet, or published port.
+const INTENT: &str = r#"version = 2
+default_action = "deny"
+
+[zones.tailnet]
+interfaces = ["tailscale0"]
+
+[zones.wan]
+interfaces = ["ens3"]
+
+[[rules]]
+id = "tailnet-host-tcp"
+source = "zone:tailnet"
+destination = "host:self"
+protocol = "tcp"
+port_scope = "any"
+action = "allow"
+priority = 10
+
+[[rules]]
+id = "tailnet-host-udp"
+source = "zone:tailnet"
+destination = "host:self"
+protocol = "udp"
+port_scope = "any"
+action = "allow"
+priority = 11
+
+[[rules]]
+id = "tailnet-published-tcp"
+source = "zone:tailnet"
+destination = "host:published"
+protocol = "tcp"
+port_scope = "any"
+action = "allow"
+priority = 20
+
+[[rules]]
+id = "tailnet-published-udp"
+source = "zone:tailnet"
+destination = "host:published"
+protocol = "udp"
+port_scope = "any"
+action = "allow"
+priority = 21
+
+[[rules]]
+id = "tailscale-direct"
+source = "zone:wan"
+destination = "host:self"
+protocol = "udp"
+ports = [41641]
+action = "allow"
+priority = 30
+
+[[rules]]
+id = "containers-host"
+source = "docker:*"
+destination = "host:self"
+protocol = "tcp"
+ports = [22, 5432]
+action = "allow"
+priority = 40
+"#;
+
+/// The host after Docker created a network and started a service on it that
+/// publishes a port no other had: the rules Docker adds for both.
+fn with_new_service() -> Host {
+    let renamed = |line: &str| {
+        line.replace("br-1a2b3c4d5e6f", SHOP_BRIDGE)
+            .replace("172.19.0.0", "172.20.0.0")
+    };
+    let published = |line: &str| {
+        line.replace("br-0a1b2c3d4e5f", SHOP_BRIDGE)
+            .replace("172.18.0.2:8201", "172.20.0.2:80")
+            .replace("172.18.0.2", "172.20.0.2")
+    };
+    let mut v4 = String::new();
+    for line in SAVE_V4.split_inclusive('\n') {
+        v4.push_str(line);
+        if line.contains("br-1a2b3c4d5e6f") {
+            v4.push_str(&renamed(line));
+        } else if line.contains("-d 172.18.0.2/32") && line.contains("-j DROP") {
+            v4.push_str(&published(line));
+        } else if line.contains("--dport 8201 -j ACCEPT") {
+            v4.push_str(&published(line).replace("--dport 8201", "--dport 80"));
+        } else if line.contains("--to-destination 172.18.0.2:8201") {
+            v4.push_str(&published(line).replace("--dport 8201", "--dport 8301"));
+        }
+    }
+    let mut listing: Value = serde_json::from_str(RULESET).unwrap();
+    let entries = listing["nftables"].as_array_mut().unwrap();
+    let mut grown = Vec::new();
+    for entry in entries.drain(..) {
+        let text = entry.to_string();
+        let rule = &entry["rule"];
+        let at = |table: &str, chain: &str| {
+            rule["family"] == "ip" && rule["table"] == table && rule["chain"] == chain
+        };
+        let added = if rule.is_object() && text.contains("br-1a2b3c4d5e6f") {
+            Some(renamed(&text))
+        } else if at("raw", "PREROUTING") && text.contains("172.18.0.2") {
+            Some(published(&text))
+        } else if at("filter", "DOCKER") && text.contains("8201") {
+            Some(published(&text).replace("8201", "80"))
+        } else if at("nat", "DOCKER") && text.contains("8201") {
+            Some(published(&text).replace("8201", "8301"))
+        } else {
+            None
+        };
+        grown.push(entry);
+        if let Some(added) = added {
+            let mut added: Value = serde_json::from_str(&added).unwrap();
+            let handle = added["rule"]["handle"].as_u64().unwrap();
+            added["rule"]["handle"] = (handle + 1000).into();
+            grown.push(added);
+        }
+    }
+    *entries = grown;
+    Host {
+        v4,
+        listing: Some(listing),
+        shop: true,
+        ..as_captured()
+    }
+}
+
+impl Host {
+    /// Everything that checks a confirmed plan later, on this host: its
+    /// publications, the container ingress, `status`'s admission, and the
+    /// boot restore.
+    fn later_checks(&self, plan: &TransactionPlan) -> Vec<String> {
+        let live = self.live_docker();
+        let mut findings = Vec::new();
+        findings.extend(
+            super::forward_check::check_published_ports(
+                plan,
+                &live,
+                &self.captured(),
+                || self.live_links(),
+                self.delivery(),
+                &|| Ok(self.observation().routes.records),
+            )
+            .unwrap(),
+        );
+        findings.extend(
+            check_forward_exemptions(plan, &live, &self.live_links(), &|| {
+                Ok(self.observation().routes.records)
+            })
+            .unwrap(),
+        );
+        findings.extend(self.admit_live(plan).err());
+        findings.extend(self.admit_restore(plan, &self.captured()).err());
+        findings
+    }
+
+    fn confirmed(&self, text: &str) -> TransactionPlan {
+        self.admit(text);
+        self.reviewed(text).1
+    }
+}
+
+#[test]
+fn a_policy_of_intent_plans_and_is_admitted_as_captured() {
+    as_captured().admit(INTENT);
+    dual_stack().admit(INTENT);
+    without_ingress_exclusion().admit(INTENT);
+    moved().admit(INTENT);
+    guarded(&["en*", "eth*"]).admit(INTENT);
+}
+
+/// No Docker lifecycle event is drift, a conflict, or a refusal: a network
+/// and a service on a new port, a container that moved, and Docker's rules
+/// gone as early at boot.
+#[test]
+fn docker_lifecycle_events_need_no_apply() {
+    let plan = as_captured().confirmed(INTENT);
+    for (label, host) in [
+        ("as planned", as_captured()),
+        ("a new network and service", with_new_service()),
+        ("a moved container", moved()),
+    ] {
+        assert_eq!(host.later_checks(&plan), Vec::<String>::new(), "{label}");
+    }
+    // Planned with the service, checked once it and its network are gone.
+    let plan = with_new_service().confirmed(INTENT);
+    assert_eq!(as_captured().later_checks(&plan), Vec::<String>::new());
+    // Docker's rules are not loaded when the boot restore runs.
+    as_captured()
+        .admit_restore(
+            &plan,
+            &CapturedFirewall {
+                outputs: [("nft", br#"{"nftables": []}"#.to_vec())]
+                    .into_iter()
+                    .chain(
+                        as_captured()
+                            .captured()
+                            .outputs
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != "nft")
+                            .map(|(key, value)| (key.as_str(), value.clone())),
+                    )
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+                legacy_tables: [Some(Vec::new()), Some(Vec::new())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_published_port_nobody_publishes_is_prepared_not_refused() {
+    let text = format!(
+        "{POLICY}\n[[rules]]\nid = \"unpublished\"\nsource = \"zone:tailnet\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [9999]\naction = \"allow\"\npriority = 90\n"
+    );
+    let policy = manyfw_core::parse_and_normalize(&text).unwrap().policy;
+    let planned = crate::observe::plan_policy(&as_captured().fake(), policy).unwrap();
+    assert_eq!(planned.refusal_reasons(), Vec::<String>::new());
+    let explanations = planned.plan.explanations.join("; ");
+    assert!(
+        explanations.contains("prepared, not proved"),
+        "{explanations}"
+    );
+}
+
+/// A translation of a published port that is not a container's is refused,
+/// planned or added later.
+#[test]
+fn a_translation_to_something_that_is_not_a_container_is_refused() {
+    let foreign = translated("10.0.0.5:8201", None);
+    let reasons = foreign.refusals(INTENT).join("; ");
+    assert!(reasons.contains("10.0.0.5"), "{reasons}");
+    let plan = as_captured().confirmed(INTENT);
+    let findings = foreign.later_checks(&plan).join("; ");
+    assert!(findings.contains("10.0.0.5"), "{findings}");
+}
+
+/// The wide host rule needs the published one to leave Docker's
+/// translations to it.
+#[test]
+fn a_wide_host_allow_without_the_published_rule_is_refused() {
+    let without = INTENT.replace(
+        "destination = \"host:published\"\nprotocol = \"tcp\"",
+        "destination = \"host:published\"\nprotocol = \"udp\"",
+    );
+    let reasons = as_captured().refusals(&without).join("; ");
+    assert!(reasons.contains("172.18.0.2"), "{reasons}");
+    assert!(reasons.contains("host:published"), "{reasons}");
+}
+
+#[test]
+fn a_guard_that_drops_a_published_source_refuses() {
+    // A source open to the internet, so with listed ports.
+    let uplink = INTENT.replace(
+        "id = \"tailnet-published-tcp\"\nsource = \"zone:tailnet\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nport_scope = \"any\"",
+        "id = \"tailnet-published-tcp\"\nsource = \"cidr:198.51.100.0/24\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [8201]",
+    );
+    let reasons = guarded(&["en*", "eth*"]).refusals(&uplink).join("; ");
+    assert!(reasons.contains("chain wan"), "{reasons}");
+}
+
+/// A bridge that is not Docker's but has a name of the admitted form is
+/// refused at planning and is drift later; one outside the form is neither.
+#[test]
+fn a_foreign_bridge_of_the_docker_name_form_refuses() {
+    let with = |name| Host {
+        foreign_bridge: Some(name),
+        ..as_captured()
+    };
+    let plan = as_captured().confirmed(INTENT);
+    for name in ["br-cafe", "br-ex"] {
+        let reasons = with(name).refusals(INTENT).join("; ");
+        assert!(reasons.contains(name), "{reasons}");
+        let findings = check_forward_exemptions(
+            &plan,
+            &with(name).live_docker(),
+            &with(name).live_links(),
+            &|| Ok(with(name).observation().routes.records),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(findings.contains(name), "{findings}");
+    }
+    for name in ["br-lan", "br-wan0"] {
+        with(name).admit(INTENT);
+    }
+}
+
+/// The host with another manager's drop of what arrives on the tunnel, in
+/// `DOCKER-USER`.
+fn with_docker_user_drop() -> Host {
+    let v4 = SAVE_V4.replace(
+        "[0:0] -A FORWARD -j DOCKER-USER\n",
+        "[0:0] -A FORWARD -j DOCKER-USER\n[0:0] -A DOCKER-USER -i tailscale0 -j DROP\n",
+    );
+    assert_ne!(v4, SAVE_V4);
+    let mut listing: Value = serde_json::from_str(RULESET).unwrap();
+    listing["nftables"].as_array_mut().unwrap().push(
+        serde_json::json!({"rule": {"family": "ip", "table": "filter",
+        "chain": "DOCKER-USER", "handle": 950, "expr": [
+            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}},
+                "right": "tailscale0"}},
+            {"drop": null}
+        ]}}),
+    );
+    Host {
+        v4,
+        listing: Some(listing),
+        ..as_captured()
+    }
+}
+
+/// The host with another manager's native DNAT of a port nothing publishes.
+fn with_foreign_native_dnat() -> Host {
+    let mut listing: Value = serde_json::from_str(RULESET).unwrap();
+    listing["nftables"].as_array_mut().unwrap().extend([
+        serde_json::json!({"table": {"family": "ip", "name": "other", "handle": 40}}),
+        serde_json::json!({"chain": {"family": "ip", "table": "other", "name": "prerouting",
+            "handle": 1, "type": "nat", "hook": "prerouting", "prio": -90, "policy": "accept"}}),
+        serde_json::json!({"rule": {"family": "ip", "table": "other", "chain": "prerouting",
+        "handle": 2, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp",
+                "field": "dport"}}, "right": 9000}},
+            {"dnat": {"addr": "10.0.0.5", "port": 9000}}
+        ]}}),
+    ]);
+    Host {
+        listing: Some(listing),
+        ..as_captured()
+    }
+}
+
+/// Real breaks and widenings are still refused, planned or added later.
+#[test]
+fn a_foreign_drop_or_translation_still_refuses_and_is_flagged_later() {
+    let plan = as_captured().confirmed(INTENT);
+    for (label, host, words) in [
+        ("DOCKER-USER drop", with_docker_user_drop(), "DOCKER-USER"),
+        ("native DNAT", with_foreign_native_dnat(), "table other"),
+    ] {
+        let reasons = host.refusals(INTENT).join("; ");
+        assert!(reasons.contains(words), "{label}: {reasons}");
+        let findings = host.later_checks(&plan).join("; ");
+        assert!(findings.contains(words), "{label}: {findings}");
+    }
+}
+
+#[test]
+fn an_own_translation_of_a_published_port_refuses() {
+    let text = format!(
+        "{INTENT}\n[[nat]]\nid = \"own\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"zone:tailnet\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [8201]\nto_address = \"10.0.0.5\"\nto_port = 8201\npriority = 5\n"
+    );
+    let parsed = manyfw_core::parse_and_normalize(&text);
+    let refused = match parsed {
+        Err(error) => format!("{error:?}"),
+        Ok(_) => as_captured().refusals(&text).join("; "),
+    };
+    assert!(refused.contains("own"), "{refused}");
+}
+
+/// A restored table's `host:published` and `docker:*` accepts keep their
+/// narrowing matches, in their own chain.
+#[test]
+fn the_checkpoint_grammar_refuses_a_widened_published_or_container_accept() {
+    let plan = as_captured().confirmed(INTENT);
+    let listing = super::tests_v2::listed(&plan);
+    super::validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+    let text = |value: &Value| value.to_string();
+    let rules = listing["nftables"].as_array().unwrap();
+    let find = |chain: &str, wanted: &str| {
+        rules
+            .iter()
+            .position(|object| {
+                object["rule"]["chain"] == chain && text(&object["rule"]["expr"]).contains(wanted)
+            })
+            .unwrap_or_else(|| panic!("no {chain} rule with {wanted}"))
+    };
+    let without = |at: usize, wanted: &[&str]| {
+        let mut widened = listing.clone();
+        let expressions = widened["nftables"][at]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap();
+        let before = expressions.len();
+        expressions.retain(|expression| !wanted.iter().any(|w| text(expression).contains(w)));
+        assert!(expressions.len() < before, "{wanted:?}");
+        widened
+    };
+    let published_input = find("input", "\"fib\"");
+    let published_forward = find("forward", "original");
+    let container = find("input", "br-0*");
+    let named = find("input", "\"docker0\"");
+    let mut moved = listing.clone();
+    moved["nftables"][published_input]["rule"]["chain"] = "forward".into();
+    for (label, widened) in [
+        (
+            "published INPUT, any interface",
+            without(published_input, &["iifname"]),
+        ),
+        (
+            "published FORWARD, any interface",
+            without(published_forward, &["iifname"]),
+        ),
+        (
+            "a pattern without its link kind",
+            without(container, &["iifkind"]),
+        ),
+        (
+            "a named bridge without its link kind",
+            without(named, &["iifkind"]),
+        ),
+        ("a published INPUT accept in FORWARD", moved),
+    ] {
+        assert!(
+            super::validate_reboot_checkpoint_json(&widened.to_string()).is_err(),
+            "{label}"
+        );
+    }
+}
+
+/// The exact matches, per family.
+#[test]
+fn published_and_container_accepts_are_exactly_these_expressions() {
+    let text = format!(
+        "{POLICY}\n[[rules]]\nid = \"published\"\nsource = \"zone:tailnet\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [8201, \"9000-9010\"]\naction = \"allow\"\npriority = 90\n[[rules]]\nid = \"containers\"\nsource = \"docker:*\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [22]\naction = \"allow\"\npriority = 91\n"
+    );
+    let plan = as_captured().reviewed(&text).1;
+    let listing = super::tests_v2::listed(&plan);
+    let emitted = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|object| object["rule"]["expr"].is_array())
+        .map(|object| {
+            (
+                object["rule"]["chain"].as_str().unwrap().to_owned(),
+                object["rule"]["expr"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let matches = |left: Value, op: &str, right: Value| serde_json::json!({"match": {"left": left, "op": op, "right": right}});
+    let meta = |key: &str| serde_json::json!({"meta": {"key": key}});
+    let original = |key: &str| serde_json::json!({"ct": {"dir": "original", "key": key}});
+    let header = |protocol: &str, field: &str| serde_json::json!({"payload": {"protocol": protocol, "field": field}});
+    let accept = serde_json::json!({"accept": null});
+    let tunnel = matches(meta("iifname"), "==", "tailscale0".into());
+    let local = matches(
+        serde_json::json!({"fib": {"flags": ["daddr"], "result": "type"}}),
+        "==",
+        "local".into(),
+    );
+    let ports = serde_json::json!({"set": [8201, {"range": [9000, 9010]}]});
+    let loopback4 = serde_json::json!({"prefix": {"addr": "127.0.0.0", "len": 8}});
+    let shared = serde_json::json!({"prefix": {"addr": "100.64.0.0", "len": 10}});
+    for (family, protocol, loopback) in [
+        ("ipv4", "ip", loopback4),
+        ("ipv6", "ip6", Value::from("::1")),
+    ] {
+        let input = vec![
+            tunnel.clone(),
+            local.clone(),
+            matches(header(protocol, "daddr"), "!=", loopback.clone()),
+            matches(header("tcp", "dport"), "==", ports.clone()),
+            accept.clone(),
+        ];
+        let forward = vec![
+            matches(meta("nfproto"), "==", family.into()),
+            tunnel.clone(),
+            matches(original(&format!("{protocol} daddr")), "!=", loopback),
+            matches(
+                serde_json::json!({"ct": {"key": "status"}}),
+                "in",
+                "dnat".into(),
+            ),
+            matches(original("proto-dst"), "==", ports.clone()),
+            matches(meta("l4proto"), "==", "tcp".into()),
+            accept.clone(),
+        ];
+        // A `docker:*` accept of `names`: links of kind bridge, never a
+        // loopback destination.
+        let container = |names: Value, loopback: Value| {
+            // IPv6 lists no `nfproto`: its header match implies it.
+            let shared =
+                (family == "ipv4").then(|| matches(header("ip", "saddr"), "!=", shared.clone()));
+            let rest = vec![
+                matches(meta("iifname"), "==", names),
+                matches(meta("iifkind"), "==", "bridge".into()),
+                matches(header(protocol, "daddr"), "!=", loopback),
+                matches(header("tcp", "dport"), "==", 22.into()),
+                accept.clone(),
+            ];
+            shared.into_iter().chain(rest).collect::<Vec<_>>()
+        };
+        let excluded = input[2]["match"]["right"].clone();
+        let pattern = container("br-0*".into(), excluded.clone());
+        let named = container("docker0".into(), excluded);
+        for (chain, wanted) in [
+            ("input", input),
+            ("forward", forward),
+            ("input", pattern),
+            ("input", named),
+        ] {
+            let wanted = (chain.to_owned(), Value::Array(wanted));
+            assert!(emitted.contains(&wanted), "{family}: {wanted:?}");
+        }
+    }
+}
+
+/// The closed-publication list says which publications a `host:published`
+/// rule reopens, by host port; a publication on loopback stays closed.
+#[test]
+fn a_published_allow_reopens_publications_by_host_port() {
+    let planned = |host: Host| {
+        let policy = manyfw_core::parse_and_normalize(INTENT).unwrap().policy;
+        crate::observe::plan_policy(&host.fake(), policy)
+            .unwrap()
+            .plan
+            .forward_default_closures
+    };
+    let closures = planned(as_captured());
+    assert!(!closures.is_empty());
+    for closure in closures {
+        let loopback = closure
+            .host_address
+            .is_some_and(|address| address.is_loopback());
+        let by = closure.allowed_by.join(",");
+        if loopback {
+            assert_eq!(by, "", "{closure:?}");
+        } else {
+            assert_eq!(by, "tailnet-published-tcp", "{closure:?}");
+        }
+    }
+}
+
+/// The public proxy policy with `source` for its 80 and 443.
+fn public_web_from(source: &str, ports: &str) -> String {
+    format!("{INTENT}{PUBLIC_WEB}")
+        .replace("source = \"any\"", &format!("source = \"{source}\""))
+        .replace("ports = [80, 443]", ports)
+}
+
+/// An uplink zone and a `/0` open the ports as `any` does, with the warning;
+/// anything wider than listed ports on the uplink is refused.
+#[test]
+fn an_uplink_zone_opens_listed_ports_only() {
+    for source in ["zone:wan", "cidr:0.0.0.0/0"] {
+        let text = public_web_from(source, "ports = [80, 443]");
+        let host = public_proxy(false);
+        host.admit(&text);
+        let (bundle, plan) = host.reviewed(&text);
+        assert!(
+            bundle
+                .plan
+                .input_warnings
+                .iter()
+                .any(|warning| warning.contains(&format!(
+                    "tcp port(s) 80, 443 (source {source}) are reachable"
+                ))),
+            "{source}: {:?}",
+            bundle.plan.input_warnings
+        );
+        assert_eq!(public_proxy(true).later_checks(&plan), Vec::<String>::new());
+    }
+    for ports in ["port_scope = \"any\"", "ports = [\"80-443\"]"] {
+        let reasons = public_proxy(false)
+            .refusals(&public_web_from("zone:wan", ports))
+            .join("; ");
+        assert!(
+            reasons.contains("individually listed"),
+            "{ports}: {reasons}"
+        );
+    }
+}
+
+/// `any` names no interface and no address: both halves are limited to the
+/// listed ports, adjacent ones included, and never a loopback destination.
+/// Neither half loaded without its ports is restored.
+#[test]
+fn a_sourceless_published_accept_is_limited_to_its_listed_ports() {
+    let text = public_web_from("any", "ports = [81, 80]");
+    let plan = as_captured().reviewed(&text).1;
+    let listing = super::tests_v2::listed(&plan);
+    super::validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+    let entries = listing["nftables"].as_array().unwrap();
+    let ports = serde_json::json!({"set": [80, 81]}).to_string();
+    let public = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object["rule"]["expr"].to_string().contains(&ports))
+        .collect::<Vec<_>>();
+    // INPUT and FORWARD, in each family.
+    assert_eq!(public.len(), 4, "{public:?}");
+    for (at, object) in public {
+        let text = object["rule"]["expr"].to_string();
+        let chain = object["rule"]["chain"].as_str().unwrap();
+        assert!(
+            !text.contains("iifname") && text.contains("daddr"),
+            "{text}"
+        );
+        assert_eq!(text.contains("\"fib\""), chain == "input", "{text}");
+        assert_eq!(text.contains("original"), chain == "forward", "{text}");
+        for widened in [
+            None,
+            Some(serde_json::json!({"set": [{"range": [80, 443]}]})),
+        ] {
+            let mut listing = listing.clone();
+            let expressions = listing["nftables"][at]["rule"]["expr"]
+                .as_array_mut()
+                .unwrap();
+            let port = expressions
+                .iter()
+                .position(|expression| expression.to_string().contains(&ports))
+                .unwrap();
+            match widened {
+                Some(range) => expressions[port]["match"]["right"] = range,
+                None => {
+                    expressions.remove(port);
+                }
+            }
+            super::validate_reboot_checkpoint_json(&listing.to_string()).unwrap_err();
+        }
+    }
+}
+
+/// An interface that gains a default route after the Apply is drift only for
+/// a rule that names more than listed ports on it.
+#[test]
+fn a_private_interface_that_becomes_an_uplink_is_drift() {
+    let routes = |link: &'static str| {
+        move || {
+            let mut records = as_captured().observation().routes.records;
+            for record in &mut records {
+                if record.prefix_length == 0 {
+                    record.interface_name = Some(link.to_owned());
+                }
+            }
+            Ok(records)
+        }
+    };
+    let drift = |text: &str, link| {
+        let plan = as_captured().reviewed(text).1;
+        super::check_published_uplinks(&operations_of(&plan), &routes(link)).unwrap()
+    };
+    assert_eq!(drift(INTENT, "ens3"), None);
+    let found = drift(INTENT, "tailscale0").unwrap();
+    assert!(
+        found.contains("tailscale0 carries a default route now"),
+        "{found}"
+    );
+    // Listed ports are what an uplink may have.
+    let listed = INTENT.replace(
+        "destination = \"host:published\"\nprotocol = \"tcp\"\nport_scope = \"any\"",
+        "destination = \"host:published\"\nprotocol = \"tcp\"\nports = [8201, 8203]",
+    );
+    let listed = listed.replace(
+        "destination = \"host:published\"\nprotocol = \"udp\"\nport_scope = \"any\"",
+        "destination = \"host:published\"\nprotocol = \"udp\"\nports = [8201, 8203]",
+    );
+    assert_eq!(drift(&listed, "tailscale0"), None);
+}
+
+/// Every port, or a range, for every container is an explicit choice: it
+/// plans with its warning when it is every port, loads, and survives Docker
+/// changes.
+#[test]
+fn every_port_for_every_container_plans_with_a_warning() {
+    let exact = "destination = \"host:self\"\nprotocol = \"tcp\"\nports = [22]";
+    for (ports, warned) in [
+        ("port_scope = \"any\"", true),
+        ("ports = [\"8000-8010\"]", false),
+    ] {
+        let text = format!(
+            "{INTENT}\n[[rules]]\nid = \"every-container\"\nsource = \"docker:*\"\n{}\naction = \"allow\"\npriority = 91\n",
+            exact.replace("ports = [22]", ports)
+        );
+        as_captured().admit(&text);
+        let (bundle, plan) = as_captured().reviewed(&text);
+        assert_eq!(
+            bundle
+                .plan
+                .input_warnings
+                .iter()
+                .any(|warning| warning.contains("every container reaches every tcp program")),
+            warned,
+            "{ports}: {:?}",
+            bundle.plan.input_warnings
+        );
+        assert_eq!(with_new_service().later_checks(&plan), Vec::<String>::new());
+    }
+}
+
+/// What the emitted `chain` does with a new connection carrying `packet`: its
+/// header fields and conntrack original, by the listing's own names. An
+/// expression the model does not know fails the test.
+fn verdict(listing: &Value, chain: &str, packet: &[(&str, Value)]) -> &'static str {
+    let field = |name: &str| {
+        packet
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let inside = |value: &Value, wanted: &Value| match wanted.get("prefix") {
+        Some(prefix) => {
+            let network: ipnet::IpNet =
+                format!("{}/{}", prefix["addr"].as_str().unwrap(), prefix["len"])
+                    .parse()
+                    .unwrap();
+            network.contains(&value.as_str().unwrap().parse::<std::net::IpAddr>().unwrap())
+        }
+        None => value == wanted,
+    };
+    let rules = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| &object["rule"])
+        .filter(|rule| rule["chain"] == chain);
+    'rules: for rule in rules {
+        for expression in rule["expr"].as_array().unwrap() {
+            if expression.get("accept").is_some() {
+                return "accept";
+            }
+            if expression.get("drop").is_some() {
+                return "drop";
+            }
+            let test = &expression["match"];
+            let left = &test["left"];
+            let name = if let Some(key) = left["meta"]["key"].as_str() {
+                key.to_owned()
+            } else if let Some(payload) = left.get("payload") {
+                format!(
+                    "{} {}",
+                    payload["protocol"].as_str().unwrap(),
+                    payload["field"].as_str().unwrap()
+                )
+            } else {
+                let key = left["ct"]["key"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{left}"));
+                match left["ct"]["dir"].as_str() {
+                    Some(direction) => format!("{direction} {key}"),
+                    None => format!("ct {key}"),
+                }
+            };
+            // A header of the other family matches nothing.
+            let Some(value) = field(&name) else {
+                assert!(
+                    name.starts_with("ip6 ") || name.starts_with("original ip6 "),
+                    "{name}"
+                );
+                continue 'rules;
+            };
+            let right = &test["right"];
+            let found = match right.get("set") {
+                Some(set) => set
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|wanted| inside(&value, wanted)),
+                None => inside(&value, right),
+            };
+            let matched = match test["op"].as_str().unwrap() {
+                "==" | "in" => found,
+                "!=" => !found,
+                op => panic!("{op}"),
+            };
+            if !matched {
+                continue 'rules;
+            }
+        }
+        panic!("a rule without a verdict: {rule}");
+    }
+    "policy"
+}
+
+/// With `route_localnet` a tailnet packet addressed to 127.0.0.1 could be
+/// translated by a loopback-only publication: ManyFW's FORWARD chain drops it,
+/// whatever else it admits.
+#[test]
+fn a_loopback_destination_translated_from_outside_is_dropped() {
+    let text = public_web_from("any", "ports = [80, 8202]");
+    let plan = as_captured().reviewed(&text).1;
+    let listing = super::tests_v2::listed(&plan);
+    let packet = |input: &str, source: &str, original: &str| {
+        vec![
+            ("nfproto", Value::from("ipv4")),
+            ("l4proto", "tcp".into()),
+            ("iifname", input.into()),
+            ("iifkind", "tun".into()),
+            ("ip saddr", source.into()),
+            ("ct state", "new".into()),
+            ("ct status", "dnat".into()),
+            ("original ip daddr", original.into()),
+            ("original proto-dst", 8202.into()),
+        ]
+    };
+    for (input, source) in [("tailscale0", "100.100.1.2"), ("ens3", "198.51.100.9")] {
+        let loopback = packet(input, source, "127.0.0.1");
+        assert_eq!(verdict(&listing, "forward", &loopback), "drop", "{input}");
+        // The same connection to an address of this host is admitted.
+        let public = packet(input, source, "203.0.113.10");
+        assert_eq!(verdict(&listing, "forward", &public), "accept", "{input}");
+    }
+}
+
+/// Opening a port to the internet excuses nothing: a guard that drops the
+/// uplink, and a translation of the port that is not a container's, refuse
+/// as they do for a private source, and the latter is drift later.
+#[test]
+fn a_public_source_still_refuses_a_guard_drop_and_a_foreign_translation() {
+    let text = public_web_from("any", "ports = [8201]");
+    let reasons = guarded(&["en*", "eth*"]).refusals(&text).join("; ");
+    assert!(reasons.contains("chain wan"), "{reasons}");
+    let foreign = translated("10.0.0.5:8201", None);
+    let reasons = foreign.refusals(&text).join("; ");
+    assert!(reasons.contains("10.0.0.5"), "{reasons}");
+    let plan = as_captured().confirmed(&text);
+    let findings = foreign.later_checks(&plan).join("; ");
+    assert!(findings.contains("10.0.0.5"), "{findings}");
+}
+
+/// `host` with a Docker network created `internal`: its bridge, and the drops
+/// Docker writes for what leaves or enters it.
+fn with_internal_network(host: Host) -> Host {
+    const BRIDGE: &str = "br-3c4d5e6f7a8b";
+    let drops = [
+        ("-s", "-o", "saddr", "oifname"),
+        ("-d", "-i", "daddr", "iifname"),
+    ];
+    let v4 = drops
+        .iter()
+        .fold(host.v4, |save, (address, interface, _, _)| {
+            let mark = ":DOCKER-USER - [0:0]\n";
+            let at = save.find(mark).unwrap() + mark.len();
+            let rule = format!(
+                "[0:0] -A DOCKER-INTERNAL ! {address} 10.99.0.0/24 {interface} {BRIDGE} -j DROP\n"
+            );
+            let end = at + save[at..].find("COMMIT").unwrap();
+            format!("{}{rule}{}", &save[..end], &save[end..])
+        });
+    let mut listing = host
+        .listing
+        .unwrap_or_else(|| serde_json::from_str(RULESET).unwrap());
+    for (handle, (_, _, field, key)) in (3000..).zip(drops) {
+        listing["nftables"].as_array_mut().unwrap().push(
+            serde_json::json!({"rule": {"family": "ip", "table": "filter",
+            "chain": "DOCKER-INTERNAL", "handle": handle, "expr": [
+                {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": field}},
+                    "right": {"prefix": {"addr": "10.99.0.0", "len": 24}}}},
+                {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": BRIDGE}},
+                {"counter": {"packets": 0, "bytes": 0}},
+                {"drop": null}
+            ]}}),
+        );
+    }
+    Host {
+        v4,
+        listing: Some(listing),
+        foreign_bridge: Some(BRIDGE),
+        ..host
+    }
+}
+
+/// What Docker drops coming from an internal network is between containers,
+/// which the exemption decides: a source that names no interface is not
+/// refused for it, planned before or after the network exists, nor is one
+/// whose private range holds the container networks.
+#[test]
+fn an_internal_network_does_not_refuse_a_published_source() {
+    for source in ["any", "cidr:172.16.0.0/12", "cidr:203.0.113.0/24"] {
+        let text = public_web_from(source, "ports = [8201, 8203]");
+        let plan = as_captured().confirmed(&text);
+        let internal = with_internal_network(as_captured());
+        assert_eq!(
+            internal.later_checks(&plan),
+            Vec::<String>::new(),
+            "{source}"
+        );
+        internal.admit(&text);
+    }
 }

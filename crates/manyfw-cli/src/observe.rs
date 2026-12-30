@@ -189,10 +189,14 @@ pub(crate) fn probe_scope(policy: &manyfw_core::NormalizedPolicy) -> ProbeScope 
             .iter()
             .any(|rule| matches!(rule.source, manyfw_core::Selector::Host(_))),
         nat: !policy.nat.is_empty(),
-        docker_sources: policy
-            .rules
-            .iter()
-            .any(|rule| matches!(rule.source, manyfw_core::Selector::Docker(_))),
+        docker_sources: policy.rules.iter().any(|rule| {
+            matches!(rule.source, manyfw_core::Selector::Docker(_))
+                && !manyfw_core::is_any_container(&rule.source)
+        }),
+        published: policy.rules.iter().any(|rule| {
+            manyfw_core::is_host_published(&rule.destination)
+                || manyfw_core::is_any_container(&rule.source)
+        }),
     }
 }
 

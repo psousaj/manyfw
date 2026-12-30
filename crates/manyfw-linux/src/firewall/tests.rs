@@ -2633,6 +2633,7 @@ fn own_target_exemption_accepts_the_fields_the_verifier_accepts() {
         container_port: 8080,
         local_only: false,
         excluded_ingress: Vec::new(),
+        bridge: None,
     };
     assert!(
         nft_translation_conflicts(

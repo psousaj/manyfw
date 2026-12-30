@@ -1,0 +1,51 @@
+# A Docker host, stated as intent: who may reach what, never which container,
+# network, or bridge. After one Apply, containers and networks change without
+# another one. See docs/SPECIFICATION.md, "Published ports and Docker
+# lifecycle".
+#
+# A deny default closes IPv4 and IPv6: keep the SSH rule that matches how you
+# reach the host before applying.
+version = 2
+default_action = "deny"
+
+[zones.tailnet]
+interfaces = ["tailscale0"]
+
+# Everything this host listens on, and every published port, for the tailnet.
+[[rules]]
+id = "tailnet-host"
+source = "zone:tailnet"
+destination = "host:self"
+protocol = "tcp"
+port_scope = "any"
+action = "allow"
+priority = 10
+
+[[rules]]
+id = "tailnet-published"
+source = "zone:tailnet"
+destination = "host:published"
+protocol = "tcp"
+port_scope = "any"
+action = "allow"
+priority = 20
+
+# Public whoever serves them, now or later: listed ports only.
+[[rules]]
+id = "public-web"
+source = "any"
+destination = "host:published"
+protocol = "tcp"
+ports = [80, 443]
+action = "allow"
+priority = 30
+
+# Every container, including ones added later, may reach SSH on this host.
+[[rules]]
+id = "containers-ssh"
+source = "docker:*"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "allow"
+priority = 40

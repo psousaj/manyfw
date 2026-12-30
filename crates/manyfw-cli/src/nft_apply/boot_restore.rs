@@ -12,17 +12,17 @@ mod firewalld;
 pub(crate) use firewalld::ManagerWait;
 
 use super::{
-    NftBackend, OWNERSHIP_DOMAIN, RECOVERY_SEMANTICS, STORE, TransactionError, TxResult,
+    LiveLinks, NftBackend, OWNERSHIP_DOMAIN, RECOVERY_SEMANTICS, STORE, TransactionError, TxResult,
     allow_nat_mappings, backend_error, build_apply_document, capture, capture_error,
     delete_owned_table_command,
     forward_check::{latest_confirmed_record, read_records_unrepaired},
     host_state::{acquire_retrying, remove_arms},
-    is_owned_object, judge_foreign_rules_for_restore, nft_runtime_ready,
+    is_owned_object, judge_foreign_rules_for_restore, nft_runtime_ready, reads_published_dnats,
     record_has_current_recovery_semantics, recovery_directory_metadata,
     refuse_forward_bypass_chains, refuse_legacy_forward_diversion, refuse_unordered_foreign_chains,
     require_trusted_executable, run_nft_json, validate_plan_structure_against, verified_allow_dnat,
-    verify_change_artifact_binding, verify_recovery_arms_except_finished, with_unverified_reasons,
-    write_atomic,
+    verified_published_dnats, verify_change_artifact_binding, verify_recovery_arms_except_finished,
+    with_unverified_reasons, write_atomic,
 };
 use crate::service::{self, Ran, ServiceManager, System as _};
 use manyfw_core::backend::{AddressFamily, PlanOperation, ShadowedAllow};
@@ -764,7 +764,8 @@ fn planned_operations(plan: &TransactionPlan) -> Vec<PlanOperation> {
 /// The capture the boot admission of `plan` reads.
 fn capture_for_admission(plan: &TransactionPlan) -> TxResult<manyfw_linux::CapturedFirewall> {
     capture(manyfw_linux::CaptureScope {
-        nat: !allow_nat_mappings(&planned_operations(plan)).is_empty(),
+        nat: !allow_nat_mappings(&planned_operations(plan)).is_empty()
+            || reads_published_dnats(&planned_operations(plan)),
         observation: false,
     })
 }
@@ -775,14 +776,19 @@ fn admit_captured(
     captured: &manyfw_linux::CapturedFirewall,
     local_sources: manyfw_core::backend::LocalSources,
     local_delivery: manyfw_core::backend::LocalSources,
+    links: impl FnOnce() -> LiveLinks,
 ) -> TxResult<Vec<ShadowedAllow>> {
-    let mappings = allow_nat_mappings(&planned_operations(plan));
+    let operations = planned_operations(plan);
+    let mappings = allow_nat_mappings(&operations);
     let ruleset = captured.listing().map_err(capture_error)?;
     // Docker's DNAT is normally absent at boot; when it is present (a later
     // manual run) only a verified one is excused, as in Apply.
-    let (verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
+    let (mut verified, mut unverified) = verified_allow_dnat(&mappings, |mapping| {
         manyfw_linux::verify_docker_nat_captured(mapping, captured)
     })?;
+    let (published, missed) = verified_published_dnats(&operations, captured, links)?;
+    verified.extend(published);
+    unverified.extend(missed);
     admit_ruleset(
         plan,
         &ruleset,
@@ -814,6 +820,7 @@ pub(super) fn forecast_boot_restore(plan: &TransactionPlan) -> TxResult<BootFore
         &capture_for_admission(plan)?,
         &manyfw_linux::local_addresses(),
         &manyfw_linux::local_delivery(),
+        &manyfw_linux::link_dumps,
     )
 }
 
@@ -823,6 +830,7 @@ fn boot_forecast(
     captured: &manyfw_linux::CapturedFirewall,
     local_sources: &manyfw_core::backend::LocalSources,
     local_delivery: &manyfw_core::backend::LocalSources,
+    links: &dyn Fn() -> LiveLinks,
 ) -> TxResult<BootForecast> {
     let mut listing = captured.listing().map_err(capture_error)?;
     if let Some(entries) = listing.get_mut("nftables").and_then(Value::as_array_mut) {
@@ -844,7 +852,7 @@ fn boot_forecast(
         backend_error(&format!("cannot encode observed nftables state: {error}"))
     })?);
     let judge = |sources, delivery| {
-        admit_captured(plan, &captured, sources, delivery).map_err(|error| error.to_string())
+        admit_captured(plan, &captured, sources, delivery, links).map_err(|error| error.to_string())
     };
     let loopback = vec![
         ipnet::IpNet::from(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8)),
@@ -904,6 +912,7 @@ impl BootHost for NftBackend {
             &capture_for_admission(plan)?,
             manyfw_linux::local_addresses(),
             manyfw_linux::local_delivery(),
+            manyfw_linux::link_dumps,
         )
     }
 

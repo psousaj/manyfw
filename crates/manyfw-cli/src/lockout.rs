@@ -461,13 +461,13 @@ pub(crate) fn check_confirmation_origin(
     }
     if !console {
         return Err(format!(
-            "no connection this command runs over was found (a console login, a tmux or screen session, or a path that is not inbound TCP, such as mosh or a cloud agent); {REOPEN}, or, on the physical or serial console, run `manyfw confirm <transaction> --console`"
+            "no connection this command runs over was found (a console login, a tmux or screen session, or a path that is not inbound TCP, such as Tailscale SSH, mosh, or a cloud agent); {REOPEN}, or, on the physical or serial console, run `manyfw confirm <transaction> --console`"
         ));
     }
     match surroundings.console_terminal() {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(format!(
-            "--console needs a controlling terminal that is a console device (/dev/ttyN, /dev/ttyS*, /dev/ttyAMA*, /dev/hvc*), and this one is not: a pseudo-terminal (tmux, screen, or sudo's use_pty; log in as root on the console) or none. Otherwise {REOPEN}"
+            "--console needs a controlling terminal that is a console device (/dev/ttyN, /dev/ttyS*, /dev/ttyAMA*, /dev/hvc*), and this one is not: a pseudo-terminal (tmux, screen, or sudo's use_pty, the default of sudo-rs; log in as root on the console) or none. Otherwise {REOPEN}"
         )),
         Err(error) => Err(format!(
             "cannot determine the controlling terminal: {error}; {REOPEN}"
