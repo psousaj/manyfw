@@ -4785,9 +4785,10 @@ fn published_dnats<'a>(
 fn published_covers(
     published: &PlanOperation,
     input: &PlanOperation,
-    port: u16,
+    dnat: &VerifiedDnat,
     operations: &[PlanOperation],
 ) -> bool {
+    let port = dnat.host_port;
     let (
         PlanOperation::EnsureRule {
             family,
@@ -4815,13 +4816,14 @@ fn published_covers(
                 .iter()
                 .all(|interface| source_interfaces.contains(interface)));
     let subnets = if super::published_every_address(published) {
-        // Every address of the family but, on IPv4, the CGNAT range.
+        // Every address of the family but, on IPv4, the CGNAT range: what an
+        // allow of this host's ports keeps of it is warned about
+        // (`shared_remainder_warnings`), and an allow of nothing else is not
+        // served at all.
         let shared = super::docker_star_excluded_sources();
         *family != AddressFamily::Ipv4
-            || (!input_subnets.is_empty()
-                && input_subnets.iter().all(|network| {
-                    !shared.contains(&network.network()) && !network.contains(&shared.network())
-                }))
+            || input_subnets.is_empty()
+            || !input_subnets.iter().all(|network| shared.contains(network))
     } else {
         source_subnets.is_empty()
             || (!input_subnets.is_empty()
@@ -4840,6 +4842,7 @@ fn published_covers(
         } if deny_family == family
             && deny_protocol == protocol
             && deny_priority <= priority)
+            && may_drop_forwarded(operation, input, dnat)
     });
     super::is_published_forward(published)
         && family == input_family
@@ -4848,6 +4851,61 @@ fn published_covers(
         && interfaces
         && subnets
         && !denied_first
+}
+
+/// Whether the FORWARD drop `deny` may match a connection of `input`'s
+/// sources that `dnat` translates. A drop of a publication matches the host
+/// port; any other the container's address and port.
+fn may_drop_forwarded(deny: &PlanOperation, input: &PlanOperation, dnat: &VerifiedDnat) -> bool {
+    let (
+        PlanOperation::EnsureRule {
+            ports,
+            host_port,
+            source_interfaces,
+            source_subnets,
+            destination_subnets,
+            ..
+        },
+        PlanOperation::EnsureRule {
+            source_interfaces: input_interfaces,
+            source_subnets: input_subnets,
+            ..
+        },
+    ) = (deny, input)
+    else {
+        return true;
+    };
+    let exact = |interfaces: &[InterfaceSelector]| {
+        !interfaces.is_empty()
+            && interfaces
+                .iter()
+                .all(|interface| matches!(interface, InterfaceSelector::Exact(_)))
+    };
+    let other_interfaces = exact(source_interfaces)
+        && exact(input_interfaces)
+        && input_interfaces
+            .iter()
+            .all(|interface| !source_interfaces.contains(interface));
+    let other_sources = !source_subnets.is_empty()
+        && !input_subnets.is_empty()
+        && !source_subnets.iter().any(|left| {
+            input_subnets
+                .iter()
+                .any(|right| left.contains(&right.network()) || right.contains(&left.network()))
+        });
+    let matches_traffic = match host_port {
+        Some(published) => *published == dnat.host_port,
+        None => {
+            super::port_in(ports, dnat.container_port)
+                && (destination_subnets.is_empty()
+                    || dnat.targets.iter().any(|target| {
+                        destination_subnets
+                            .iter()
+                            .any(|network| network.contains(target))
+                    }))
+        }
+    };
+    !other_interfaces && !other_sources && matches_traffic
 }
 
 /// An allow that is not a published FORWARD one. An INPUT allow to this host
@@ -4875,9 +4933,9 @@ fn analyze_input_or_other(
         for dnat in published_dnats(operation, ruleset) {
             if crate::is_host_published(destination)
                 || crate::is_any_container(source)
-                || operations.iter().any(|published| {
-                    published_covers(published, operation, dnat.host_port, operations)
-                })
+                || operations
+                    .iter()
+                    .any(|published| published_covers(published, operation, dnat, operations))
             {
                 excused.push(dnat.clone());
             } else {
@@ -4892,10 +4950,46 @@ fn analyze_input_or_other(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        // The rules that already publish one of them.
+        let publishing = operations
+            .iter()
+            .filter(|published| super::is_published_forward(published))
+            .filter_map(|published| match (published, operation) {
+                (
+                    PlanOperation::EnsureRule {
+                        rule_id,
+                        family,
+                        protocol,
+                        ports,
+                        ..
+                    },
+                    PlanOperation::EnsureRule {
+                        family: own_family,
+                        protocol: own_protocol,
+                        ..
+                    },
+                ) if family == own_family
+                    && protocol == own_protocol
+                    && uncovered.iter().any(|&port| super::port_in(ports, port)) =>
+                {
+                    Some(rule_id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
         for finding in &mut findings {
-            finding.notes.push(format!(
-                "Docker publishes port(s) {ports}: a rule with destination = \"host:published\", these ports (or port_scope = \"any\") and the same source admits their containers"
-            ));
+            finding.notes.push(if publishing.is_empty() {
+                format!(
+                    "Docker publishes port(s) {ports}: a rule with destination = \"host:published\", these ports (or port_scope = \"any\") and the same source admits their containers"
+                )
+            } else {
+                format!(
+                    "Docker publishes port(s) {ports}, and rule {publishing} does not admit all of this rule's sources to them (or a deny comes before it): add a host:published rule for the rest"
+                )
+            });
         }
     }
     findings

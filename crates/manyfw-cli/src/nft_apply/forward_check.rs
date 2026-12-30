@@ -84,52 +84,71 @@ pub(crate) fn forward_check() -> Report {
             )
         },
         |plan| {
-            let observation = (discover_live_docker(), manyfw_linux::link_dumps());
-            check_forward_bindings(
-                plan,
-                &source(&observation),
-                &observation.0,
-                &observation.1,
-                &manyfw_linux::local_delivery(),
-                &manyfw_linux::route_dump,
-                |docker| {
-                    // One capture for every publication's verification and
-                    // translation search; an inconsistent one is unknown.
-                    let captured = super::capture(manyfw_linux::CaptureScope {
-                        nat: true,
-                        observation: false,
-                    })?;
-                    if let Some(detail) = check_forward_docker_targets_with(
+            reread_once(
+                || {
+                    served.borrow_mut().clear();
+                    let observation = (discover_live_docker(), manyfw_linux::link_dumps());
+                    check_forward_bindings(
                         plan,
-                        docker,
-                        |mapping| verify_forward_nat(mapping, &captured),
-                        ForwardDrift::Publication,
-                    )? {
-                        return Ok(Some(detail));
-                    }
-                    served.replace(published_services(
-                        plan,
-                        docker,
-                        &captured,
-                        manyfw_linux::link_dumps,
-                    )?);
-                    check_published_ports(
-                        plan,
-                        docker,
-                        &captured,
-                        manyfw_linux::link_dumps,
-                        (
-                            manyfw_linux::local_addresses(),
-                            manyfw_linux::local_delivery(),
-                        ),
+                        &source(&observation),
+                        &observation.0,
+                        &observation.1,
+                        &manyfw_linux::local_delivery(),
                         &manyfw_linux::route_dump,
+                        |docker| {
+                            // One capture for every publication's verification
+                            // and translation search; an inconsistent one is
+                            // unknown.
+                            let captured = super::capture(manyfw_linux::CaptureScope {
+                                nat: true,
+                                observation: false,
+                            })?;
+                            if let Some(detail) = check_forward_docker_targets_with(
+                                plan,
+                                docker,
+                                |mapping| verify_forward_nat(mapping, &captured),
+                                ForwardDrift::Publication,
+                            )? {
+                                return Ok(Some(detail));
+                            }
+                            served.borrow_mut().extend(published_services(
+                                plan,
+                                docker,
+                                &captured,
+                                manyfw_linux::link_dumps,
+                            )?);
+                            let mut notes = Vec::new();
+                            let drift = check_published_ports(
+                                plan,
+                                docker,
+                                &captured,
+                                manyfw_linux::link_dumps,
+                                (
+                                    manyfw_linux::local_addresses(),
+                                    manyfw_linux::local_delivery(),
+                                ),
+                                &manyfw_linux::route_dump,
+                                &mut notes,
+                            );
+                            served.borrow_mut().extend(notes);
+                            drift
+                        },
                     )
                 },
+                |found| matches!(found, Ok(None)),
             )
         },
     );
     report.details.extend(served.into_inner());
     report
+}
+
+/// Docker, the links, and the firewall are read one after another, so a
+/// container recreated between those reads can look like drift. What does not
+/// pass is read once more, whole, and the second result is the one reported.
+pub(super) fn reread_once<T>(mut read: impl FnMut() -> T, passes: impl FnOnce(&T) -> bool) -> T {
+    let first = read();
+    if passes(&first) { first } else { read() }
 }
 
 /// [`manyfw_core::backend::published_services`] of `plan` on the live state.
@@ -156,8 +175,10 @@ fn published_services(
 }
 
 /// The `host:published` ports of `plan` on the live state: nothing but
-/// Docker translates them, nothing foreign stops them, and whoever Docker
-/// translates them to is a container.
+/// Docker translates them, and whoever Docker translates them to is a
+/// container. Foreign drops and rejects of what they allow, which only
+/// restrict (a ban), are judged as the boot restore judges them: named in
+/// `notes`, and no drift.
 pub(super) fn check_published_ports(
     plan: &TransactionPlan,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
@@ -168,6 +189,7 @@ pub(super) fn check_published_ports(
         manyfw_core::backend::LocalSources,
     ),
     routes: LiveRoutes<'_>,
+    notes: &mut Vec<String>,
 ) -> TxResult<Option<String>> {
     let operations = plan
         .operations
@@ -197,7 +219,7 @@ pub(super) fn check_published_ports(
         .cloned()
         .collect::<Vec<_>>();
     let listing = captured.listing().map_err(super::capture_error)?;
-    if let Err(error) = super::validate_foreign_rules_with_delivery(
+    let judged = super::judge_foreign_rules_for_restore(
         &listing,
         &forwards,
         &captured.legacy(),
@@ -205,10 +227,36 @@ pub(super) fn check_published_ports(
         Some(sources),
         Some(delivery),
         &verified,
-    ) {
-        return Ok(Some(
-            super::with_unverified_reasons(error, &unverified).to_string(),
-        ));
+    );
+    match judged {
+        Err(error) => {
+            return Ok(Some(
+                super::with_unverified_reasons(error, &unverified).to_string(),
+            ));
+        }
+        Ok(shadowed) => {
+            // As the boot restore: no such exception for a policy that
+            // translates addresses. `forwards` hides the translations from
+            // the judgement above.
+            let translates = operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    manyfw_core::backend::PlanOperation::EnsureTranslation { .. }
+                )
+            });
+            if let Some(allow) = shadowed.first().filter(|_| translates) {
+                return Ok(Some(format!(
+                    "{} (the confirmed policy translates addresses (NAT), so a shadowed allow is drift)",
+                    allow.finding
+                )));
+            }
+            notes.extend(shadowed.iter().map(|allow| {
+                format!(
+                    "not drift, since it only refuses more: {} (`manyfw status` reports it as a conflict, and the next Apply refuses it)",
+                    allow.finding
+                )
+            }));
+        }
     }
     super::published_target_drift(&operations, docker, captured, || links)
 }

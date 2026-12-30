@@ -260,12 +260,19 @@ fn strip_save_counters(line: &str) -> &str {
 
 /// The one nat dump of a family: the `*nat` section of the same
 /// `iptables-save -c` read the frontend dumps and the observation use
-/// (counters stripped), never a second `-t nat` read.
+/// (counters stripped), never a second `-t nat` read. A host proven to have
+/// no iptables ([`iptables_proven_absent`]) has no rule in it: an empty dump.
+/// Every other failure to read it is an error.
 fn nat_dump<R: ReadOnlyRunner + ?Sized>(
     runner: &R,
     save_program: &'static str,
 ) -> Result<String, FirewallObservationError> {
-    let dump = runner.run(save_program, &["-c"])?;
+    let dump = match runner.run(save_program, &["-c"]) {
+        Err(FirewallObservationError::Unavailable { .. }) if iptables_proven_absent(runner) => {
+            return Ok(String::new());
+        }
+        read => read?,
+    };
     let dump = std::str::from_utf8(&dump).map_err(|_| FirewallObservationError::Failed {
         program: save_program,
         code: None,
@@ -2686,6 +2693,32 @@ fn xtables_tools_absent_in(directories: &[&std::path::Path]) -> bool {
     })
 }
 
+/// ADR-0007 D9: whether this host has no iptables at all, so no rules of it:
+/// neither save command is there, no distribution directory holds a frontend
+/// (a restricted `PATH` hides no installation), no legacy table is active,
+/// and the listing was read and holds no xtables expression whose parameters
+/// only a dump could give.
+fn iptables_proven_absent(runner: &(impl ReadOnlyRunner + ?Sized)) -> bool {
+    ["iptables-save", "ip6tables-save"].into_iter().all(|save| {
+        matches!(
+            runner.run(save, &["-c"]),
+            Err(FirewallObservationError::Unavailable { .. })
+        )
+    }) && [AddressFamily::Ipv4, AddressFamily::Ipv6]
+        .into_iter()
+        .all(|family| match runner.legacy_table_names(family) {
+            Ok(tables) => tables.is_none_or(|tables| tables.is_empty()),
+            Err(_) => false,
+        })
+        && runner
+            .run("nft", &["-j", "list", "ruleset"])
+            .is_ok_and(|listing| {
+                serde_json::from_slice::<serde_json::Value>(&listing)
+                    .is_ok_and(|document| !holds_xt_expression(&document))
+            })
+        && runner.xtables_tools_absent()
+}
+
 /// What a failure to start `program` means. Only a program that is not there
 /// (`NotFound`) is `Unavailable`: it has no rules to show. Any other failure
 /// to start it (resource exhaustion, a text file busy, an argument list too
@@ -3064,6 +3097,8 @@ fn capture_firewall_with(
             let _ = recorder.run(save, &["--version"]);
             let _ = recorder.legacy_table_names(family);
         }
+        // What an empty nat dump on a host without iptables rests on.
+        let _ = recorder.xtables_tools_absent();
     }
     let last = runner.run("nft", &["-j", "list", "ruleset"])?;
     if canonical_listing(&first).is_none() || canonical_listing(&first) != canonical_listing(&last)
@@ -3294,25 +3329,8 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         iptables_material.extend_from_slice(b"ipv6\0");
         iptables_material.extend_from_slice(bytes);
     }
-    // ADR-0007 D9: a frontend that is not installed has no rules to show. A
-    // host has no iptables at all only when neither save command is there,
-    // no distribution directory holds one (a restricted `PATH` hides no
-    // installation), no legacy table is active, and the listing was read and
-    // holds no xtables expression whose parameters only a dump could give.
-    let iptables_not_installed = [&ip4, &ip6]
-        .iter()
-        .all(|read| matches!(read, Err(FirewallObservationError::Unavailable { .. })))
-        && [AddressFamily::Ipv4, AddressFamily::Ipv6]
-            .iter()
-            .all(|family| match runner.legacy_table_names(*family) {
-                Ok(tables) => tables.is_none_or(|tables| tables.is_empty()),
-                Err(_) => false,
-            })
-        && nft.as_ref().is_ok_and(|listing| {
-            serde_json::from_slice::<serde_json::Value>(listing)
-                .is_ok_and(|document| !holds_xt_expression(&document))
-        })
-        && runner.xtables_tools_absent();
+    // ADR-0007 D9: a frontend that is not installed has no rules to show.
+    let iptables_not_installed = iptables_proven_absent(runner);
     let mut observations = Vec::new();
     let mut collection_complete = limitations.is_empty();
     let mut family_completeness = BTreeMap::from([

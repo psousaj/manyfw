@@ -1148,7 +1148,7 @@ fn v2_a_deny_to_this_host_that_forwarding_would_bypass_is_refused_or_warned() {
     );
     let later = DENY.replace("priority = 10", "priority = 30");
     parse_and_normalize(&deny_then_published("zone:tailnet", &later)).unwrap();
-    // Disjoint interfaces never meet; an unknown relation is a warning.
+    // Disjoint interfaces never meet; an unknown relation is refused.
     let report = parse_and_normalize(&deny_then_published("zone:wan", DENY)).unwrap();
     assert!(
         !report
@@ -1158,15 +1158,72 @@ fn v2_a_deny_to_this_host_that_forwarding_would_bypass_is_refused_or_warned() {
         "{:?}",
         report.diagnostics
     );
-    let report = parse_and_normalize(&deny_then_published("zone:office", DENY)).unwrap();
+    let message = error_message(&deny_then_published("zone:office", DENY));
     assert!(
-        report
+        message.contains("Conflict") && message.contains("forwarded"),
+        "{message}"
+    );
+}
+
+/// A deny to an address or zone may name this host, whose addresses `check`
+/// does not know: it says so, unless nothing can overlap.
+#[test]
+fn v2_a_deny_to_a_network_before_a_published_allow_is_warned_by_check() {
+    let policy = |source: &str, destination: &str, rest: &str, allow: &str| {
+        intent(&format!(
+            "{}\n{}",
+            intent_rule("d", source, destination, rest),
+            intent_rule("p", allow, "host:published", TCP_22),
+        ))
+    };
+    const DENY: &str = "protocol = \"tcp\"\nports = [22]\naction = \"deny\"\npriority = 10\n";
+    let warned = |text: String| {
+        parse_and_normalize(&text)
+            .unwrap_or_else(|error| panic!("{error:?}\n{text}"))
             .diagnostics
             .iter()
-            .any(|d| d.message.contains("forwarded")),
-        "{:?}",
-        report.diagnostics
-    );
+            .any(|d| {
+                d.code == DiagnosticCode::UnknownOverlap
+                    && d.message.contains("an address of this host")
+                    && d.message.contains("docker:<id>")
+            })
+    };
+    for destination in ["cidr:203.0.113.10", "cidr:0.0.0.0/0", "cidr:2001:db8::/32"] {
+        assert!(
+            warned(policy("zone:tailnet", destination, DENY, "zone:tailnet")),
+            "{destination}"
+        );
+        assert!(
+            warned(policy("any", destination, DENY, "zone:office")),
+            "{destination}"
+        );
+    }
+    // Loopback is never a published destination; disjoint sources, other
+    // ports or protocols, a later deny, and a `docker:*` allow, which has no
+    // FORWARD rule, are not warned about.
+    let other_port = DENY.replace("[22]", "[23]");
+    let other_protocol = DENY.replace("tcp", "udp");
+    let later = DENY.replace("priority = 10", "priority = 30");
+    for text in [
+        policy("zone:tailnet", "cidr:127.0.0.0/8", DENY, "zone:tailnet"),
+        policy("zone:wan", "cidr:203.0.113.10", DENY, "zone:tailnet"),
+        policy(
+            "zone:tailnet",
+            "cidr:203.0.113.10",
+            &other_port,
+            "zone:tailnet",
+        ),
+        policy(
+            "zone:tailnet",
+            "cidr:203.0.113.10",
+            &other_protocol,
+            "zone:tailnet",
+        ),
+        policy("zone:tailnet", "cidr:203.0.113.10", &later, "zone:tailnet"),
+        policy("any", "cidr:203.0.113.10", DENY, "docker:*"),
+    ] {
+        assert!(!warned(text.clone()), "{text}");
+    }
 }
 
 #[test]

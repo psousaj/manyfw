@@ -317,6 +317,11 @@ that admits, stated plainly:
   main-table default route; between such a link's creation and that report it
   is admitted as a container bridge. Nothing is admitted from any other
   interface.
+- Which interface is an uplink is read from the main table only (a `/0`, or a
+  route shorter than `/8` or `/16` outside private space). A host whose
+  Internet path is in another table alone (policy routing, a VPN's own table)
+  is not seen as having an uplink there, so a zone of that interface counts as
+  private and takes ranges and `port_scope = "any"`.
 - `docker:*` trusts every container, including one added later, for the ports
   it names, whatever source address it sends (Docker grants `CAP_NET_RAW`).
   With every port, a compromised container reaches every program listening on

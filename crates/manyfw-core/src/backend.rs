@@ -3499,6 +3499,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     nat_warnings.extend(kept_port_warnings(&operations));
     let mut input_warnings = input_default_warnings(&operations, &host_snapshot);
     input_warnings.extend(published::exposure_warnings(&input.policy, &host_snapshot));
+    input_warnings.extend(published::shared_remainder_warnings(&operations));
     if policy_consumes_docker_evidence(&input.policy) {
         input_warnings.extend(host_network_notice(&docker_snapshot));
     }
@@ -5723,6 +5724,9 @@ fn intent_rule_refusal(
     if let Some(reason) = crate::policy_v2::published_source_refusal(&rule.source, &policy.zones) {
         return Some(format!("rule {}: {reason}", rule.id));
     }
+    if let Some(detail) = outranked_deny_refusal(policy, rule, host) {
+        return Some(detail);
+    }
     if crate::listed_ports_only(&rule.ports) {
         return None;
     }
@@ -5732,6 +5736,60 @@ fn intent_rule_refusal(
             rule.id
         )
     })
+}
+
+/// Why a deny before the `host:published` allow `rule` would not be obeyed:
+/// its destination may hold an address of this host, and the forwarded
+/// connection a published port makes names the container's instead. Unknown
+/// addresses may be any.
+fn outranked_deny_refusal(
+    policy: &NormalizedPolicy,
+    rule: &crate::Rule,
+    host: &crate::host::HostNetworkObservation,
+) -> Option<String> {
+    let delivery = paths::plan_local_delivery(host);
+    let families = rule_families(policy, rule);
+    crate::policy_v2::network_denies(&policy.rules, &policy.zones, rule).find_map(
+        |(deny, destinations)| {
+            families.iter().find_map(|&family| {
+                let destinations = destinations
+                    .iter()
+                    .filter(|network| network.addr().is_ipv4() == (family == AddressFamily::Ipv4))
+                    .copied()
+                    .collect::<Vec<_>>();
+                if destinations.is_empty() {
+                    return None;
+                }
+                let held = match delivery.of(family) {
+                    // Loopback, multicast, and the limited broadcast are no
+                    // destination a published rule matches.
+                    Ok(local) => local
+                        .into_iter()
+                        .chain(delivery.unresolved(family))
+                        .filter(|prefix| {
+                            !crate::policy_v2::is_loopback_network(prefix)
+                                && !paths::always_local_delivery(family).contains(prefix)
+                        })
+                        .find(|prefix| {
+                            destinations.iter().any(|destination| {
+                                destination.contains(&prefix.network())
+                                    || prefix.contains(&destination.network())
+                            })
+                        })
+                        .map(|prefix| format!("its destination holds {prefix}, an address of this host"))?,
+                    Err(reason) => format!(
+                        "whether its destination holds an address of this host cannot be told ({reason})"
+                    ),
+                };
+                Some(format!(
+                    "rule {}: deny rule {} cannot stop what it admits to host:published: {held}, and a published port is reached through FORWARD, where the deny sees the container's address and port; {}",
+                    rule.id,
+                    deny.id,
+                    crate::policy_v2::DENY_BYPASS_HINT
+                ))
+            })
+        },
+    )
 }
 
 /// The OUTPUT paths of a schema v2 rule with a `host:` source (ADR-0007

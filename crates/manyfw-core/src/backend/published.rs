@@ -60,6 +60,133 @@ pub fn published_every_address(operation: &PlanOperation) -> bool {
         })
 }
 
+/// What a `host:published` allow of every address leaves of a `host:self`
+/// allow on the ports both name: IPv4 sources in
+/// [`docker_star_excluded_sources`], which no other `host:published` allow
+/// admits either. Docker translates a published port away from this host, so
+/// they do not reach its container.
+pub(super) fn shared_remainder_warnings(operations: &[PlanOperation]) -> Vec<String> {
+    let shared = docker_star_excluded_sources();
+    let may_be_shared = |networks: &[ipnet::IpNet]| {
+        networks.is_empty()
+            || networks
+                .iter()
+                .any(|network| shared.contains(network) || network.contains(&shared))
+    };
+    let admits_interfaces = |published: &[InterfaceSelector], own: &[InterfaceSelector]| {
+        published.is_empty()
+            || (!own.is_empty() && own.iter().all(|interface| published.contains(interface)))
+    };
+    let mut warnings = std::collections::BTreeSet::new();
+    for own in operations {
+        let PlanOperation::EnsureRule {
+            rule_id,
+            destination: Selector::Host(host),
+            path: PacketPath::Input,
+            action: Action::Allow,
+            family: AddressFamily::Ipv4,
+            protocol,
+            ports,
+            source_interfaces,
+            source_subnets,
+            ..
+        } = own
+        else {
+            continue;
+        };
+        if host != "self" || !may_be_shared(source_subnets) {
+            continue;
+        }
+        let forwards = |any_interface: bool| {
+            operations
+                .iter()
+                .filter_map(move |operation| match operation {
+                    PlanOperation::EnsureRule {
+                        rule_id: published,
+                        family: AddressFamily::Ipv4,
+                        protocol: published_protocol,
+                        ports: published_ports,
+                        source_interfaces: published_interfaces,
+                        source_subnets: published_subnets,
+                        ..
+                    } if is_published_forward(operation)
+                        && published_protocol == protocol
+                        && (any_interface
+                            || admits_interfaces(published_interfaces, source_interfaces)) =>
+                    {
+                        Some((operation, published, published_ports, published_subnets))
+                    }
+                    _ => None,
+                })
+        };
+        for (operation, published, published_ports, _) in forwards(false) {
+            if !published_every_address(operation) {
+                continue;
+            }
+            // A public source names listed ports only.
+            let PortScope::Specific(ranges) = published_ports else {
+                continue;
+            };
+            let left = ranges
+                .iter()
+                .flat_map(|range| range.start..=range.end)
+                .filter(|&port| port_in(ports, port))
+                .filter(|&port| {
+                    !forwards(false).any(|(other, _, other_ports, other_subnets)| {
+                        admits_shared(other, other_ports, other_subnets, port)
+                    })
+                })
+                .collect::<Vec<_>>();
+            if left.is_empty() {
+                continue;
+            }
+            // Rules that admit them on the interfaces they name only.
+            let partly = forwards(true)
+                .filter(|(other, _, other_ports, other_subnets)| {
+                    left.iter()
+                        .any(|&port| admits_shared(other, other_ports, other_subnets, port))
+                })
+                .map(|(_, rule, ..)| rule.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let partly = if partly.is_empty() {
+                "add a host:published rule for them (for example source = \"zone:<tailnet>\")"
+                    .to_owned()
+            } else {
+                format!(
+                    "rule {} admits them on its own interfaces only",
+                    partly.join(", ")
+                )
+            };
+            warnings.insert(format!(
+                "rule {rule_id}: IPv4 sources in {shared} (Tailscale's range) do not reach port(s) {} of a published container through rule {published}, and Docker translates the port away from this host; {partly}",
+                left.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    warnings.into_iter().collect()
+}
+
+/// Whether the `host:published` allow `operation`, which names its sources,
+/// admits every address of the CGNAT range to `port`.
+fn admits_shared(
+    operation: &PlanOperation,
+    ports: &PortScope,
+    subnets: &[ipnet::IpNet],
+    port: u16,
+) -> bool {
+    !published_every_address(operation)
+        && port_in(ports, port)
+        && (subnets.is_empty()
+            || subnets
+                .iter()
+                .any(|network| network.contains(&docker_star_excluded_sources())))
+}
+
 /// Whether `ports` holds `port`.
 pub fn port_in(ports: &PortScope, port: u16) -> bool {
     match ports {
@@ -111,14 +238,17 @@ fn exact_bridge_names<'a>(bridges: impl IntoIterator<Item = &'a str>) -> Vec<Str
 }
 
 /// The interfaces of the main table's default routes: what reaches the
-/// Internet. A route that states no interface refuses, as does an incomplete
-/// observation.
+/// Internet. A default route is a `/0` or any route shorter than `/8` (IPv4)
+/// or `/16` (IPv6), as a VPN's two halves or a provider's `2000::/3` are,
+/// unless it lies wholly in a private range. Routes of other tables (policy
+/// routing) are not counted. A route that states no interface refuses, as
+/// does an incomplete observation.
 pub fn default_route_interfaces(routes: &[NetworkRoute]) -> Result<BTreeSet<String>, String> {
     const MAIN_TABLE: u32 = 254;
     routes
         .iter()
         .filter(|route| {
-            route.prefix_length == 0
+            reaches_widely(route)
                 && route.route_type == RouteType::Unicast
                 && route.table.is_none_or(|table| table == MAIN_TABLE)
         })
@@ -129,6 +259,15 @@ pub fn default_route_interfaces(routes: &[NetworkRoute]) -> Result<BTreeSet<Stri
                 .ok_or_else(|| "a default route of the main table names no interface".to_owned())
         })
         .collect()
+}
+
+/// Whether the destination of `route` is wide enough to be a default route.
+fn reaches_widely(route: &NetworkRoute) -> bool {
+    let shortest = if route.destination.is_ipv4() { 8 } else { 16 };
+    route.prefix_length == 0
+        || (route.prefix_length < shortest
+            && !ipnet::IpNet::new(route.destination, route.prefix_length)
+                .is_ok_and(|network| is_private_network(&network)))
 }
 
 /// [`default_route_interfaces`] of a host observation whose routes are
@@ -365,7 +504,7 @@ pub fn published_target_refusal(
         }
         let serves = |target: &IpAddr| {
             docker.containers.iter().any(|container| {
-                container.lifecycle == docker::LifecycleState::Running
+                serves_its_ports(container)
                     && container.observed_endpoints.iter().any(|endpoint| {
                         endpoint.host.port == dnat.host_port
                             && endpoint.container_port == dnat.container_port
@@ -380,11 +519,21 @@ pub fn published_target_refusal(
         };
         if dnat.targets.is_empty() || !dnat.targets.iter().all(serves) {
             return Some(format!(
-                "{publication}, which is no running container publishing it; a host:published rule would admit the forwarded connection to it"
+                "{publication}, which is no running or paused container publishing it; a host:published rule would admit the forwarded connection to it"
             ));
         }
     }
     None
+}
+
+/// Whether Docker's translations of `container`'s published ports are still
+/// its own: running, or paused (`docker pause` freezes its processes and
+/// keeps its network and its ports).
+fn serves_its_ports(container: &docker::ContainerObservation) -> bool {
+    matches!(
+        container.lifecycle,
+        docker::LifecycleState::Running | docker::LifecycleState::Paused
+    )
 }
 
 /// Whether `operation` is the FORWARD half of a `host:published` allow.
@@ -481,7 +630,7 @@ pub fn published_services(
                 .containers
                 .iter()
                 .find(|container| {
-                    container.lifecycle == docker::LifecycleState::Running
+                    serves_its_ports(container)
                         && container.observed_endpoints.iter().any(|endpoint| {
                             endpoint.host.port == dnat.host_port
                                 && endpoint
@@ -491,7 +640,7 @@ pub fn published_services(
                         })
                 })
                 .map_or_else(
-                    || "no running container Docker reports".to_owned(),
+                    || "no running or paused container Docker reports".to_owned(),
                     |container| {
                         container.logical_identity.as_ref().map_or_else(
                             || "an unnamed container".to_owned(),

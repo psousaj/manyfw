@@ -276,7 +276,7 @@ fn enrich(
     host: &mut Host,
     v2: bool,
 ) -> ObservationSnapshot {
-    enrich_docker_nat(policy, snapshot, &mut host.backend, &host.captured, v2)
+    enrich_docker_nat(policy, snapshot, &mut host.backend, &host.captured, v2).unwrap()
 }
 
 fn plan_of(
@@ -670,4 +670,27 @@ fn the_scratch_plan_never_reaches_the_backend_or_the_input() {
         PublicationMechanism::Unknown("unknown".into())
     );
     assert_eq!(observed.backend.observation.backend, BackendKind::Nftables);
+}
+
+/// A translation read that fails is the planner's failure, as it is Apply's:
+/// never an empty list of published ports.
+#[test]
+fn an_unreadable_nat_dump_fails_planning_a_published_policy() {
+    for name in MODES {
+        let mut host = captured_host(name);
+        let snapshot = snapshot(name, PublicationMechanism::Nat);
+        let mut policy = v2_policy(&snapshot);
+        policy.rules[1].destination = manyfw_core::Selector::Host("published".into());
+        host.captured.outputs.remove("iptables-save");
+        host.captured.outputs.remove("iptables-save -c");
+        for key in ["iptables-save", "iptables-save -c"] {
+            host.captured.failures.insert(
+                key.into(),
+                manyfw_linux::FirewallObservationError::PermissionDenied,
+            );
+        }
+        let error = enrich_docker_nat(&policy, &snapshot, &mut host.backend, &host.captured, true)
+            .unwrap_err();
+        assert!(error.0.contains("cannot be read"), "{name}: {}", error.0);
+    }
 }

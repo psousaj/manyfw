@@ -237,6 +237,8 @@ struct Host {
     foreign_bridge: Option<&'static str>,
     /// A web proxy publishing 80 and 443 (see [`public_proxy`]).
     proxy: Option<&'static Container>,
+    /// Whether every container is paused (`docker pause`).
+    paused: bool,
 }
 
 /// The host as captured.
@@ -252,6 +254,7 @@ fn as_captured() -> Host {
         shop: false,
         foreign_bridge: None,
         proxy: None,
+        paused: false,
     }
 }
 
@@ -437,6 +440,17 @@ impl Host {
     }
 
     fn docker(&self) -> DockerDiscoveryResult {
+        let mut docker = self.running_docker();
+        if self.paused {
+            for container in &mut docker.containers {
+                container.lifecycle = manyfw_core::docker::LifecycleState::Paused;
+                container.operational_status = manyfw_core::docker::OperationalStatus::Paused;
+            }
+        }
+        docker
+    }
+
+    fn running_docker(&self) -> DockerDiscoveryResult {
         if self.ipv6 {
             docker_with(
                 &[("app", "fd00:18::2"), ("data", "fd00:19::2")],
@@ -493,6 +507,7 @@ impl Host {
     ) {
         let mut local: Vec<ipnet::IpNet> = links()
             .into_iter()
+            .chain(self.added_links())
             .flat_map(|(_, _, addresses)| addresses)
             .map(|(address, _)| ipnet::IpNet::from(address))
             .collect();
@@ -1613,21 +1628,15 @@ impl Host {
     fn later_checks(&self, plan: &TransactionPlan) -> Vec<String> {
         let live = self.live_docker();
         let mut findings = Vec::new();
+        findings.extend(published_check(self, plan, &live).0);
         findings.extend(
-            super::forward_check::check_published_ports(
+            super::forward_check::check_forward_bindings_for_tests(
                 plan,
                 &live,
-                &self.captured(),
-                || self.live_links(),
-                self.delivery(),
+                &self.live_links(),
+                &self.delivery().1,
                 &|| Ok(self.observation().routes.records),
             )
-            .unwrap(),
-        );
-        findings.extend(
-            check_forward_exemptions(plan, &live, &self.live_links(), &|| {
-                Ok(self.observation().routes.records)
-            })
             .unwrap(),
         );
         findings.extend(self.admit_live(plan).err());
@@ -1827,17 +1836,35 @@ fn a_foreign_drop_or_translation_still_refuses_and_is_flagged_later() {
     }
 }
 
+/// The policy's own translation of a port `host:published` covers is
+/// refused: of one a container publishes as a collision with it, of one
+/// nothing publishes because the published allow would admit the forwarded
+/// connection to the translation's target.
 #[test]
 fn an_own_translation_of_a_published_port_refuses() {
-    let text = format!(
-        "{INTENT}\n[[nat]]\nid = \"own\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"zone:tailnet\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [8201]\nto_address = \"10.0.0.5\"\nto_port = 8201\npriority = 5\n"
-    );
-    let parsed = manyfw_core::parse_and_normalize(&text);
-    let refused = match parsed {
-        Err(error) => format!("{error:?}"),
-        Ok(_) => as_captured().refusals(&text).join("; "),
+    let refused = |port: u16| {
+        as_captured()
+            .refusals(&format!(
+                "{INTENT}\n[[nat]]\nid = \"own\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"zone:tailnet\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [{port}]\nto_address = \"10.0.0.5\"\nto_port = {port}\npriority = 5\n"
+            ))
+            .join("; ")
     };
-    assert!(refused.contains("own"), "{refused}");
+    let published = refused(8201);
+    assert!(
+        published.contains("NAT entry own: Docker publishes tcp port 8201 (docker:web)"),
+        "{published}"
+    );
+    let unpublished = refused(9100);
+    assert!(
+        !unpublished.contains("Docker publishes tcp port 9100")
+            && unpublished.contains(
+                "allow rule tailnet-published-tcp may conflict with ManyFW NAT entry own"
+            )
+            && unpublished.contains(
+                "it translates a connection to a published port to 10.0.0.5, which is not a verified DNAT of Docker"
+            ),
+        "{unpublished}"
+    );
 }
 
 /// A restored table's `host:published` and `docker:*` accepts keep their
@@ -2358,5 +2385,474 @@ fn an_internal_network_does_not_refuse_a_published_source() {
             "{source}"
         );
         internal.admit(&text);
+    }
+}
+
+/// A deny to this host's address does not reach a connection Docker forwards:
+/// planning refuses it before a `host:published` allow, whatever form names
+/// the address, unless it provably cannot overlap.
+#[test]
+fn a_deny_to_this_hosts_address_is_not_outranked_by_a_published_allow() {
+    let deny = |source: &str, destination: &str, ports: &str, priority: u32| {
+        format!(
+            "{INTENT}\n[zones.office]\nsubnets = [\"198.51.100.0/24\"]\n\n[[rules]]\nid = \"office-block\"\nsource = \"{source}\"\ndestination = \"{destination}\"\nprotocol = \"tcp\"\nports = [{ports}]\naction = \"deny\"\npriority = {priority}\n"
+        )
+    };
+    let host = as_captured();
+    for destination in [
+        "cidr:203.0.113.10/32",
+        "cidr:203.0.113.0/24",
+        "cidr:0.0.0.0/0",
+        "cidr:2001:db8::10/128",
+        "cidr:172.18.0.1/32",
+    ] {
+        let reasons = host
+            .refusals(&deny("zone:office", destination, "8201", 1))
+            .join("; ");
+        assert!(
+            reasons.contains("deny rule office-block cannot stop")
+                && reasons.contains("docker:<id>"),
+            "{destination}: {reasons}"
+        );
+    }
+    for (label, text) in [
+        (
+            "another host's address",
+            deny("zone:office", "cidr:198.51.100.7/32", "8201", 1),
+        ),
+        (
+            "loopback",
+            deny("zone:office", "cidr:127.0.0.0/8", "8201", 1),
+        ),
+        (
+            "a later deny",
+            deny("zone:office", "cidr:203.0.113.10/32", "8201", 99),
+        ),
+        (
+            "disjoint sources",
+            deny("zone:wan", "cidr:203.0.113.10/32", "41000", 1),
+        ),
+    ] {
+        assert_eq!(host.refusals(&text), Vec::<String>::new(), "{label}");
+    }
+}
+
+/// An address this host gains after the Apply, inside a deny's destination,
+/// is drift and refuses Apply.
+#[test]
+fn an_address_that_enters_a_denied_destination_later_is_drift() {
+    let text = format!(
+        "{INTENT}\n[[rules]]\nid = \"tailnet-block\"\nsource = \"zone:tailnet\"\ndestination = \"cidr:172.20.0.1/32\"\nprotocol = \"tcp\"\nports = [8301]\naction = \"deny\"\npriority = 1\n"
+    );
+    let plan = as_captured().confirmed(&text);
+    let findings = with_new_service().later_checks(&plan).join("; ");
+    assert!(findings.contains("tailnet-block"), "findings: {findings}");
+}
+
+/// `host` as if Tailscale were not installed: none of its chains or rules.
+fn without_tailscale(host: Host) -> Host {
+    let strip = |save: &str| {
+        save.split_inclusive('\n')
+            .filter(|line| !line.contains("ts-") && !line.contains("CONNMARK"))
+            .collect::<String>()
+    };
+    let mut listing = host
+        .listing
+        .unwrap_or_else(|| serde_json::from_str(RULESET).unwrap());
+    listing["nftables"].as_array_mut().unwrap().retain(|entry| {
+        let text = entry.to_string();
+        !text.contains("\"ts-") && !text.contains("CONNMARK")
+    });
+    Host {
+        v4: strip(&host.v4),
+        v6: strip(&host.v6),
+        listing: Some(listing),
+        ..host
+    }
+}
+
+/// SSH and a web port on this host, and the web port's containers, from one
+/// source.
+fn web_and_host(source: &str, host_source: &str) -> String {
+    format!(
+        "version = 2\ndefault_action = \"deny\"\n\n[zones.wan]\ninterfaces = [\"ens3\"]\n\n[zones.tailnet4]\nsubnets = [\"100.64.0.0/10\"]\n\n[[rules]]\nid = \"host-web\"\nsource = \"{host_source}\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [22, 80]\naction = \"allow\"\npriority = 10\n\n[[rules]]\nid = \"published-web\"\nsource = \"{source}\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [80]\naction = \"allow\"\npriority = 20\n"
+    )
+}
+
+/// A public published allow beside a `host:self` allow of the same source
+/// covers Docker's translation of the port, planned before any container
+/// publishes it. What it leaves out, IPv4 sources in 100.64.0.0/10, is a
+/// named warning, never a refusal or drift.
+#[test]
+fn a_public_published_allow_covers_the_host_allow_of_its_source() {
+    for source in ["any", "cidr:0.0.0.0/0", "zone:wan"] {
+        let text = web_and_host(source, source);
+        let before = without_tailscale(as_captured());
+        before.admit(&text);
+        let (bundle, plan) = before.reviewed(&text);
+        assert!(
+            bundle.plan.input_warnings.iter().any(|warning| warning
+                .contains("rule host-web: IPv4 sources in 100.64.0.0/10")
+                && warning.contains("80")
+                && warning.contains("published-web")),
+            "{source}: {:?}",
+            bundle.plan.input_warnings
+        );
+        let after = without_tailscale(public_proxy(false));
+        assert_eq!(after.later_checks(&plan), Vec::<String>::new(), "{source}");
+        after.admit(&text);
+    }
+    // Sources wholly in that range are not served at all: still refused, and
+    // the hint names the rule that leaves them out.
+    let reasons = without_tailscale(public_proxy(false))
+        .refusals(&web_and_host("any", "zone:tailnet4"))
+        .join("; ");
+    assert!(
+        reasons.contains("published-web does not admit all of this rule's sources"),
+        "{reasons}"
+    );
+}
+
+/// `docker pause` freezes a container's processes and keeps its network and
+/// its published ports: no drift, no refusal.
+#[test]
+fn a_paused_container_still_serves_its_published_ports() {
+    let plan = as_captured().confirmed(INTENT);
+    let paused = Host {
+        paused: true,
+        ..as_captured()
+    };
+    assert_eq!(paused.later_checks(&plan), Vec::<String>::new());
+    paused.admit(INTENT);
+}
+
+/// An uplink's routes need not be one `/0`: a VPN's two halves and a
+/// provider's `2000::/3` reach the Internet as well. A private range, an
+/// on-link network, or a route of another table does not count.
+#[test]
+fn a_short_prefix_route_of_the_main_table_makes_an_uplink() {
+    let route = |destination: &str, table: u32| {
+        let network: ipnet::IpNet = destination.parse().unwrap();
+        NetworkRoute {
+            family: if network.addr().is_ipv4() {
+                IpFamily::Ipv4
+            } else {
+                IpFamily::Ipv6
+            },
+            destination: network.addr(),
+            prefix_length: network.prefix_len(),
+            gateway: None,
+            interface_index: Some(7),
+            interface_name: Some("vpn0".to_owned()),
+            table: Some(table),
+            metric: None,
+            route_type: RouteType::Unicast,
+        }
+    };
+    let uplinks =
+        |routes: &[NetworkRoute]| manyfw_core::backend::default_route_interfaces(routes).unwrap();
+    for destination in [
+        "0.0.0.0/0",
+        "::/0",
+        "0.0.0.0/1",
+        "128.0.0.0/1",
+        "64.0.0.0/2",
+        "8.0.0.0/7",
+        "2000::/3",
+        "2000::/15",
+    ] {
+        assert_eq!(
+            uplinks(&[route(destination, 254)]).len(),
+            1,
+            "{destination}"
+        );
+        assert!(
+            uplinks(&[route(destination, 52)]).is_empty(),
+            "{destination}"
+        );
+    }
+    for destination in [
+        "10.0.0.0/8",
+        "203.0.0.0/16",
+        "192.168.1.0/24",
+        "fc00::/7",
+        "fe80::/10",
+        "2001::/16",
+        "2001:db8::/64",
+    ] {
+        assert!(
+            uplinks(&[route(destination, 254)]).is_empty(),
+            "{destination}"
+        );
+    }
+}
+
+/// Each loopback exclusion and each CGNAT exclusion the grammar can tell is
+/// required of a saved accept at boot, and a source open to the internet is
+/// restored with listed ports only.
+#[test]
+fn a_saved_accept_without_an_exclusion_or_widened_is_not_restored() {
+    let star = format!(
+        "{INTENT}\n[[rules]]\nid = \"every-container\"\nsource = \"docker:*\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [\"8000-8010\"]\naction = \"allow\"\npriority = 91\n"
+    );
+    let range = serde_json::json!({"set": [{"range": [80, 443]}]});
+    let is_ports = |expression: &Value| {
+        expression["match"]["left"]["payload"]["field"] == "dport"
+            || expression["match"]["left"]["ct"]["key"] == "proto-dst"
+    };
+    let is_exclusion = |expression: &Value| {
+        let right = expression["match"]["right"].to_string();
+        expression["match"]["op"] == "!="
+            && (right.contains("127.0.0.0")
+                || right.contains("::1")
+                || right.contains("100.64.0.0"))
+    };
+    let mut removed = 0;
+    let mut widened = 0;
+    for (text, public_address) in [
+        (star, None),
+        (public_web_from("any", "ports = [80, 443]"), None),
+        (
+            public_web_from("cidr:198.51.100.0/24", "ports = [80, 443]"),
+            None,
+        ),
+        (
+            public_web_from("cidr:10.0.0.0/8", "ports = [\"80-443\"]"),
+            Some("198.51.100.0"),
+        ),
+    ] {
+        let plan = as_captured().reviewed(&text).1;
+        let listing = super::tests_v2::listed(&plan);
+        super::validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+        let rules = listing["nftables"].as_array().unwrap();
+        for (at, object) in rules.iter().enumerate() {
+            let Some(expressions) = object["rule"]["expr"].as_array() else {
+                continue;
+            };
+            if !object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+            {
+                continue;
+            }
+            let has = |needle: &str| expressions.iter().any(|e| e.to_string().contains(needle));
+            let published = has("\"fib\"") || has("\"status\"");
+            let container = has("iifkind");
+            if !published && !container {
+                continue;
+            }
+            let changed = |index: usize, replacement: Option<Value>| {
+                let mut listing = listing.clone();
+                let expressions = listing["nftables"][at]["rule"]["expr"]
+                    .as_array_mut()
+                    .unwrap();
+                match replacement {
+                    Some(value) => expressions[index]["match"]["right"] = value,
+                    None => {
+                        expressions.remove(index);
+                    }
+                }
+                listing
+            };
+            for (index, expression) in expressions.iter().enumerate() {
+                if is_exclusion(expression) {
+                    removed += 1;
+                    let listing = changed(index, None);
+                    assert!(
+                        super::validate_reboot_checkpoint_json(&listing.to_string()).is_err(),
+                        "without {expression}: {object}"
+                    );
+                }
+            }
+            let public = text.contains("source = \"any\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [80")
+                || text.contains("cidr:198.51.100.0/24");
+            if public && has("[80,443]") {
+                widened += 1;
+                let index = expressions.iter().position(is_ports).unwrap();
+                let listing = changed(index, Some(range.clone()));
+                assert!(
+                    super::validate_reboot_checkpoint_json(&listing.to_string()).is_err(),
+                    "a public range: {object}"
+                );
+            }
+            // A private source with a range, made public.
+            if let Some(address) = public_address.filter(|_| has("10.0.0.0")) {
+                widened += 1;
+                let index = expressions
+                    .iter()
+                    .position(|e| e.to_string().contains("10.0.0.0"))
+                    .unwrap();
+                for length in [24, 0] {
+                    let prefix = serde_json::json!({"prefix": {"addr": if length == 0 { "0.0.0.0" } else { address }, "len": length}});
+                    let listing = changed(index, Some(prefix));
+                    assert!(
+                        super::validate_reboot_checkpoint_json(&listing.to_string()).is_err(),
+                        "a public source /{length} with a range: {object}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(removed >= 8 && widened >= 4, "{removed} {widened}");
+}
+
+/// The host with a fail2ban-style ban of one tailnet address in DOCKER-USER.
+fn with_docker_user_ban() -> Host {
+    let v4 = SAVE_V4.replace(
+        "[0:0] -A FORWARD -j DOCKER-USER\n",
+        "[0:0] -A FORWARD -j DOCKER-USER\n[0:0] -A DOCKER-USER -s 100.100.1.2/32 -j DROP\n",
+    );
+    assert_ne!(v4, SAVE_V4);
+    let mut listing: Value = serde_json::from_str(RULESET).unwrap();
+    listing["nftables"].as_array_mut().unwrap().push(
+        serde_json::json!({"rule": {"family": "ip", "table": "filter",
+        "chain": "DOCKER-USER", "handle": 950, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                "right": "100.100.1.2"}},
+            {"drop": null}
+        ]}}),
+    );
+    Host {
+        v4,
+        listing: Some(listing),
+        ..as_captured()
+    }
+}
+
+/// `forward-check`'s published-port check of `plan` on `host`, with the
+/// Docker observation `docker`: its drift, and its notes.
+fn published_check(
+    host: &Host,
+    plan: &TransactionPlan,
+    docker: &DockerDiscoveryResult,
+) -> (Option<String>, Vec<String>) {
+    let mut notes = Vec::new();
+    let drift = super::forward_check::check_published_ports(
+        plan,
+        docker,
+        &host.captured(),
+        || host.live_links(),
+        host.delivery(),
+        &|| Ok(host.observation().routes.records),
+        &mut notes,
+    )
+    .unwrap();
+    (drift, notes)
+}
+
+/// A drop or reject that another manager adds to what the policy allows only
+/// restricts: as the boot restore, `forward-check` names it and reports no
+/// drift. A translation is no such thing.
+#[test]
+fn a_foreign_ban_is_named_and_is_not_drift() {
+    let plan = as_captured().confirmed(INTENT);
+    let banned = with_docker_user_ban();
+    let (drift, notes) = published_check(&banned, &plan, &banned.live_docker());
+    assert_eq!(drift, None);
+    assert!(
+        notes.iter().any(|note| note.contains("DOCKER-USER")),
+        "{notes:?}"
+    );
+    // Apply and `status`'s `conflicts` still say it.
+    assert!(
+        banned
+            .admit_live(&plan)
+            .unwrap_err()
+            .contains("DOCKER-USER")
+    );
+    let translated = with_foreign_native_dnat();
+    let (drift, _) = published_check(&translated, &plan, &translated.live_docker());
+    assert!(drift.unwrap().contains("foreign rule"));
+}
+
+/// The boot restore makes no shadow-only exception for a policy that
+/// translates addresses, and neither does `forward-check`.
+#[test]
+fn a_foreign_ban_beside_a_translating_policy_is_drift() {
+    // Without the UDP allows, a UDP translation overlaps none of the rules.
+    let tcp = INTENT
+        .split("[[rules]]")
+        .filter(|rule| !rule.contains("-udp\""))
+        .collect::<Vec<_>>()
+        .join("[[rules]]");
+    let plan = as_captured().confirmed(&format!(
+        "{tcp}\n[[nat]]\nid = \"own\"\nchain = \"dstnat\"\naction = \"redirect\"\nsource = \"zone:tailnet\"\ndestination = \"host:self\"\nprotocol = \"udp\"\nports = [9100]\nto_port = 9101\npriority = 5\n"
+    ));
+    assert_eq!(
+        published_check(&as_captured(), &plan, &as_captured().live_docker()).0,
+        None
+    );
+    let banned = with_docker_user_ban();
+    let (drift, notes) = published_check(&banned, &plan, &banned.live_docker());
+    let drift = drift.expect("a translating policy has no shadow-only exception");
+    assert!(
+        drift.contains("DOCKER-USER") && drift.contains("NAT"),
+        "{drift}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A container recreated between `forward-check`'s Docker read and its
+/// firewall capture looks moved once: the second read is what is reported.
+#[test]
+fn a_redeploy_between_the_reads_is_not_drift() {
+    let plan = as_captured().confirmed(INTENT);
+    let stale = public_proxy(false).live_docker();
+    let after = public_proxy(true);
+    assert!(published_check(&after, &plan, &stale).0.is_some());
+    let mut reads = [stale.clone(), after.live_docker()].into_iter();
+    let found = super::forward_check::reread_once(
+        || published_check(&after, &plan, &reads.next().unwrap()).0,
+        Option::is_none,
+    );
+    assert_eq!(found, None);
+    // What stays wrong is reported, and nothing is read a third time.
+    let mut reads = 0;
+    let found = super::forward_check::reread_once(
+        || {
+            reads += 1;
+            published_check(&after, &plan, &stale).0
+        },
+        Option::is_none,
+    );
+    assert!(found.is_some() && reads == 2, "{found:?} {reads}");
+}
+
+/// The rules of one operation share one comment digest (`lo`, the named
+/// bridges and each name pattern of the exemption): an interrupted Apply is
+/// verified by each rule's own expression at its own place, never by digest.
+#[test]
+fn rules_sharing_one_comment_digest_are_verified_one_by_one() {
+    let plan = as_captured().confirmed(INTENT);
+    let listing = super::tests_v2::listed(&plan);
+    let verified = |listing: &Value| NftBackend::verify_interrupted_plan(&plan, listing).is_ok();
+    assert!(verified(&listing));
+    let mut shared = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (index, object) in listing["nftables"].as_array().unwrap().iter().enumerate() {
+        if let Some(comment) = object["rule"]["comment"].as_str() {
+            shared.entry(comment.to_owned()).or_default().push(index);
+        }
+    }
+    shared.retain(|_, indexes| indexes.len() > 1);
+    // IPv4 and IPv6: `lo`, the named bridges and sixteen patterns each.
+    assert!(
+        shared
+            .values()
+            .filter(|indexes| indexes.len() == 18)
+            .count()
+            >= 2,
+        "{shared:?}"
+    );
+    for indexes in shared.values() {
+        for pair in indexes.windows(2) {
+            // One rule twice and its neighbour missing, the same digests.
+            let mut duplicated = listing.clone();
+            duplicated["nftables"][pair[1]] = listing["nftables"][pair[0]].clone();
+            assert!(!verified(&duplicated), "duplicated {pair:?}");
+            let mut swapped = duplicated;
+            swapped["nftables"][pair[0]] = listing["nftables"][pair[1]].clone();
+            swapped["nftables"][pair[1]] = listing["nftables"][pair[0]].clone();
+            assert!(!verified(&swapped), "swapped {pair:?}");
+        }
     }
 }

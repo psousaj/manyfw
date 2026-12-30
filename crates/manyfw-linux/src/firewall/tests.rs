@@ -5451,3 +5451,83 @@ mod tailscale_marks_and_interface_patterns {
         }
     }
 }
+
+/// A host without iptables, for Docker's native nftables backend: proven
+/// absence is an empty nat dump, so its translations are still read, in a
+/// capture too.
+#[test]
+fn a_host_without_iptables_reads_dockers_native_translations() {
+    let (mapping, listing, _) = native_nft_dnat_fixture();
+    let runner = NoIptablesRunner {
+        listing: Box::leak(listing.to_string().into_boxed_str()),
+        ..NoIptablesRunner::alpine()
+    };
+    for scope in [
+        CaptureScope {
+            nat: true,
+            observation: false,
+        },
+        CaptureScope {
+            nat: true,
+            observation: true,
+        },
+    ] {
+        let captured = capture_firewall_with(&runner, scope).unwrap();
+        let candidates = docker_dnat_candidates(&captured).unwrap();
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.host_port == mapping.host_port),
+            "{candidates:?}"
+        );
+        assert_eq!(nat_dump(&captured, "iptables-save").unwrap(), "");
+    }
+}
+
+/// Any other failure to read a nat dump stays a failure: absence is proven or
+/// it is not.
+#[test]
+fn an_unproven_absence_of_iptables_is_no_empty_nat_dump() {
+    let failures = [
+        NoIptablesRunner {
+            tools_absent: false,
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            legacy: Ok(Some(vec!["nat".into()])),
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            legacy: Err(FirewallObservationError::PermissionDenied),
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            v4: FirewallObservationError::PermissionDenied,
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            v6: FirewallObservationError::Failed {
+                program: "ip6tables-save",
+                code: Some(1),
+            },
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            listing: r#"{"nftables":[{"rule":{"expr":[{"xt":{"type":"match"}}]}}]}"#,
+            ..NoIptablesRunner::alpine()
+        },
+    ];
+    for runner in failures {
+        let captured = capture_firewall_with(
+            &runner,
+            CaptureScope {
+                nat: true,
+                observation: false,
+            },
+        )
+        .unwrap();
+        assert!(nat_dump(&runner, "iptables-save").is_err());
+        assert!(nat_dump(&captured, "iptables-save").is_err());
+        assert!(docker_dnat_candidates(&captured).is_err());
+    }
+}

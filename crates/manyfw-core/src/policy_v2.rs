@@ -562,6 +562,63 @@ fn sources_overlap(
     }
 }
 
+/// What an operator can do about a deny a published allow would outrank.
+pub(crate) const DENY_BYPASS_HINT: &str = "give the allow the higher precedence, narrow the deny's sources, ports, or destination, or deny the container itself with destination = \"docker:<id>\"";
+
+/// The denies of the ports `rule` allows that come before it.
+fn outranking_denies<'a>(rules: &'a [Rule], rule: &'a Rule) -> impl Iterator<Item = &'a Rule> {
+    rules.iter().filter(|deny| {
+        deny.action != Action::Allow
+            && deny.priority <= rule.priority
+            && deny.protocol == rule.protocol
+            && ports_overlap(&deny.ports, &rule.ports)
+    })
+}
+
+/// The denies before the `host:published` allow `rule` that may share a
+/// source with it and name their destination by address, with the networks
+/// that could be this host's: a loopback one is never a published
+/// destination. None for a `docker:*` allow, which forwards nothing.
+pub(crate) fn network_denies<'a>(
+    rules: &'a [Rule],
+    zones: &'a BTreeMap<String, Zone>,
+    rule: &'a Rule,
+) -> impl Iterator<Item = (&'a Rule, Vec<ipnet::IpNet>)> {
+    outranking_denies(rules, rule).filter_map(move |deny| {
+        let networks = match &deny.destination {
+            Selector::Cidr(network) => vec![*network],
+            Selector::Zone(name) => zones.get(name)?.subnets.clone(),
+            _ => return None,
+        };
+        let networks = networks
+            .into_iter()
+            .filter(|network| !is_loopback_network(network))
+            .collect::<Vec<_>>();
+        (!is_any_container(&rule.source)
+            && !networks.is_empty()
+            && sources_overlap(&deny.source, &rule.source, zones) != Some(false))
+        .then_some((deny, networks))
+    })
+}
+
+/// Whether every address of `network` is loopback.
+pub(crate) fn is_loopback_network(network: &ipnet::IpNet) -> bool {
+    network.network().is_loopback() && network.broadcast().is_loopback()
+}
+
+fn deny_overlap_warning(deny: &Rule, allow: &Rule, message: String) -> Diagnostic {
+    Diagnostic {
+        code: DiagnosticCode::UnknownOverlap,
+        severity: Severity::Warning,
+        message,
+        location: Some(format!(
+            "rules[id=\"{}\"],rules[id=\"{}\"]",
+            deny.id, allow.id
+        )),
+        rule_ids: vec![deny.id.clone(), allow.id.clone()],
+    }
+}
+
 /// The checks of `host:published` that need the zones: its sources, and the
 /// denies to this host that it would not obey. Such a deny acts on INPUT
 /// only, while a published port is reached through FORWARD.
@@ -630,37 +687,51 @@ fn analyze_published(
                 rule_ids: vec![rule.id.clone()],
             });
         }
-        for deny in rules.iter().filter(|deny| {
-            deny.action != Action::Allow
-                && deny.priority <= rule.priority
-                && matches!(&deny.destination, Selector::Host(id)
-                    if id == HOST_SELF || id.starts_with(HOST_LOCAL_ADDRESS_PREFIX))
-                && deny.protocol == rule.protocol
-                && ports_overlap(&deny.ports, &rule.ports)
-        }) {
+        for deny in outranking_denies(rules, rule) {
+            if !matches!(&deny.destination, Selector::Host(id)
+                if id == HOST_SELF || id.starts_with(HOST_LOCAL_ADDRESS_PREFIX))
+            {
+                continue;
+            }
             let detail = format!(
-                "deny rule {:?} acts on traffic delivered to this host only, so connections to a published container, which are forwarded, would still be admitted by rule {:?}; give the allow the higher precedence, or narrow one of them",
-                deny.id, rule.id
+                "deny rule {:?} acts on traffic delivered to this host only, so connections to a published container, which are forwarded, would still be admitted by rule {:?}; {}",
+                deny.id, rule.id, DENY_BYPASS_HINT
             );
             match sources_overlap(&deny.source, &rule.source, zones) {
-                Some(true) => {
+                // A `docker:*` allow forwards nothing (the FORWARD exemption
+                // does), so only a proven overlap is refused for it.
+                None if is_any_container(&rule.source) => {
+                    diagnostics.push(deny_overlap_warning(
+                        deny,
+                        rule,
+                        format!("if their sources overlap, {detail}"),
+                    ));
+                }
+                Some(false) => {}
+                Some(true) | None => {
                     return Err(Validation {
                         code: ErrorCode::Conflict,
                         message: detail,
                     });
                 }
-                None => diagnostics.push(Diagnostic {
-                    code: DiagnosticCode::UnknownOverlap,
-                    severity: Severity::Warning,
-                    message: format!("if their sources overlap, {detail}"),
-                    location: Some(format!(
-                        "rules[id=\"{}\"],rules[id=\"{}\"]",
-                        deny.id, rule.id
-                    )),
-                    rule_ids: vec![deny.id.clone(), rule.id.clone()],
-                }),
-                Some(false) => {}
             }
+        }
+        for (deny, destinations) in network_denies(rules, zones, rule) {
+            diagnostics.push(deny_overlap_warning(
+                deny,
+                rule,
+                format!(
+                    "if {} holds an address of this host, planning refuses: deny rule {:?} cannot stop what rule {:?} admits to a published container, which is forwarded and no longer names that address or port; {}",
+                    destinations
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    deny.id,
+                    rule.id,
+                    DENY_BYPASS_HINT
+                ),
+            ));
         }
     }
     Ok(diagnostics)

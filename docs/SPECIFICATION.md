@@ -735,7 +735,14 @@ neither). Apply and `apply --dry-run`:
   reads one consistent capture: the nftables listing, the legacy state, and
   the iptables-nft frontend dumps, each read once and replayed for every
   consumer (a failed read replays as that failure, never as an empty
-  state: a denied legacy table-name read leaves the legacy state unknown);
+  state: a denied legacy table-name read leaves the legacy state unknown).
+  A host proven to have no iptables at all (neither save command starts, no
+  distribution directory holds a frontend, no legacy table is active, and the
+  listing holds no xtables expression) has no rule in a nat dump: an empty
+  one, so Docker's native nftables mode needs no iptables. Every other failure
+  to read a dump stops `plan --observe`, `apply`, `forward-check`, and the
+  boot restore alike, as does a host where only one of the two save commands
+  is missing;
   the listing is read again last and must be unchanged (counters aside).
   The nat dump every consumer reads is the `*nat` section of the one
   `iptables-save -c` read of each family; it is read again at the end of
@@ -787,6 +794,18 @@ service on a new published port, a redeploy or rename, a new container
 address, a network created, removed, or recreated, a Docker restart, a
 reboot. Only a change that breaks or widens the policy is reported.
 
+`forward-check`, `status`, `apply`, and `apply --dry-run` read Docker, the
+links, and the firewall one after another, so a redeploy between those reads
+can look like a change: a check that does not pass is read once more, whole,
+and the second result is the one reported. `docker pause` changes nothing: a
+paused container still serves its published ports.
+
+A drop or reject that another manager adds to traffic a `host:published` rule
+allows (a fail2ban ban in `DOCKER-USER`) only refuses more. As the boot
+restore does, `forward-check` names it and reports no drift; `status`
+`conflicts` reports it and the next Apply refuses it, as for any allow. A
+policy with `[[nat]]` has no such exception.
+
 ```toml
 [[rules]]
 id = "tailnet-published"
@@ -814,19 +833,40 @@ It is an allow of `tcp` or `udp`, in a destination only, with exact ports,
 ranges, or `port_scope = "any"` (every port; `ports` and `[[nat]]` refuse it).
 Sources are `zone:`, `cidr:`, `any`, or `docker:*`; `docker:<id>` and `host:`
 are refused, and so is an interface pattern. A zone with subnets covers only
-their families. A deny of the same traffic to `host:self` or
-`host:local-address:` with equal or earlier priority acts on INPUT only, so it
-is refused when the overlap is proven and warned about when it cannot be told.
+their families.
+
+**A deny before a published allow.** A published port is reached through
+FORWARD, where only the container's address and port are seen. So a deny of
+the same protocol and ports with equal or earlier priority does not stop it
+when it names this host:
+
+- to `host:self` or `host:local-address:`, it is refused unless the two
+  sources provably cannot overlap;
+- to a `cidr:` or a `zone:` with subnets, `check` warns, and planning refuses
+  it unless the sources cannot overlap or the destination holds no
+  non-loopback address of this host (unknown addresses may be any).
+
+Give the allow the higher precedence, narrow the deny, or deny the container
+(`destination = "docker:<id>"`). An address this host gains later inside such
+a destination is drift in `forward-check`. A rule's destination is required,
+and `any` is not one, so no deny names every destination.
 
 **Sources open to the internet** (owner decision, 2026-12-30). A source is
 public when it is `any`; a `cidr:`, or a zone with subnets only, that holds an
 address outside private space; or a zone whose interface has a main-table
-default route (another table, such as a Tailscale exit node's, does not
+default route (below; another table, such as a Tailscale exit node's, does not
 count) or whose uplink cannot be told because the routes are not completely
 observed, unless its subnets are all private. A zone of another interface is
 private, whatever its subnets. Private space is RFC 1918, `100.64.0.0/10`,
 `169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, and `::1`;
 documentation and other special ranges count as public.
+
+A **default route**, here and for the container-bridge checks above, is a
+unicast route of the main table that is a `/0` or is shorter than `/8` (IPv4)
+or `/16` (IPv6), as a VPN's `0.0.0.0/1` and `128.0.0.0/1` or a provider's
+`2000::/3` are, unless it lies wholly in private space. Routes of other tables
+(policy routing) are not counted: an uplink reached only through them is not
+detected.
 
 ```toml
 [[rules]]
@@ -848,7 +888,9 @@ public `cidr:` or zone can also be spoofed on any uplink it does not exclude.
 A source that names no narrower address (`any`, `/0`, or a public zone of
 interfaces alone) does not admit IPv4 sources in `100.64.0.0/10`, which
 Tailscale drops on every interface but its own; a `zone:` or `cidr:` rule
-admits them where intended. An interface that gains a default route after the
+admits them where intended. A `host:self` allow of the same port is still
+covered by it: the plan warns, naming the ports, that those sources do not
+reach a published container, and neither refuses nor reports drift for them. An interface that gains a default route after the
 Apply, on a rule with more than listed ports, is refused by `apply` and is
 drift in `forward-check`.
 

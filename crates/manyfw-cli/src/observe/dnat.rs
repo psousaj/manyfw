@@ -20,6 +20,7 @@
 //! The scratch plan is never reported: the caller plans the returned
 //! snapshot for real.
 
+use super::ObserveError;
 use crate::nft_apply::{
     UNVERIFIED_NAT_SHAPE, allow_nat_mapping, describe_nat_mapping, drop_nat_mapping,
     verify_docker_dnat_candidates,
@@ -275,13 +276,13 @@ pub(crate) fn enrich_docker_nat(
     backend: &mut BackendCapabilityObservation,
     captured: &CapturedFirewall,
     v2_probe: bool,
-) -> ObservationSnapshot {
+) -> Result<ObservationSnapshot, ObserveError> {
     let observed = snapshot.docker();
     let docker = locate_publication_targets(observed.clone(), captured);
     // `host:published` and `docker:*` name no container: every translation
     // of Docker's shape in the capture is verified, as admission does. One
-    // that cannot be read or verified is left to the analysis, which refuses
-    // what it may affect.
+    // that cannot be verified is left to the analysis, which refuses what it
+    // may affect; a failure to read them is the planner's failure, as Apply's.
     let mut published = if v2_probe && reads_published(policy) {
         let host = snapshot.host();
         verify_docker_dnat_candidates(
@@ -294,8 +295,8 @@ pub(crate) fn enrich_docker_nat(
                 ))
             },
         )
-        .map(|(verified, _)| verified)
-        .unwrap_or_default()
+        .map_err(|error| ObserveError(error.to_string()))?
+        .0
     } else {
         Vec::new()
     };
@@ -306,11 +307,11 @@ pub(crate) fn enrich_docker_nat(
         .any(is_tentative)
     {
         record_verified(backend, published);
-        return if docker == observed {
+        return Ok(if docker == observed {
             snapshot.clone()
         } else {
             ObservationSnapshot::compose(docker, snapshot.host())
-        };
+        });
     }
     // Pass 1: the scratch plan, every tentative endpoint a NAT.
     let mut scratch = docker.clone();
@@ -426,7 +427,7 @@ pub(crate) fn enrich_docker_nat(
         verified.extend(published);
         record_verified(backend, verified);
     }
-    ObservationSnapshot::compose(enriched, snapshot.host())
+    Ok(ObservationSnapshot::compose(enriched, snapshot.host()))
 }
 
 /// Whether a rule of `policy` admits connections Docker translates without

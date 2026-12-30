@@ -235,7 +235,7 @@ pub(crate) fn plan_policy(
         &mut observed.backend,
         &observed.captured,
         observed.facts.proved.v2_probe,
-    );
+    )?;
     let input = manyfw_core::backend::PlannerInput {
         policy,
         observation: snapshot,

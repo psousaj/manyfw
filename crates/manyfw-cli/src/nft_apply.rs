@@ -2644,11 +2644,18 @@ pub(crate) type LiveRoutes<'a> =
     &'a dyn Fn() -> Result<Vec<manyfw_core::host::NetworkRoute>, String>;
 
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    validate_forward_targets_from(
-        plan,
-        discover_live_docker,
-        manyfw_linux::link_dumps,
-        &manyfw_linux::route_dump,
+    // Admission changes nothing: a refusal that a redeploy between its reads
+    // caused is gone when they are all made again.
+    forward_check::reread_once(
+        || {
+            validate_forward_targets_from(
+                plan,
+                discover_live_docker,
+                manyfw_linux::link_dumps,
+                &manyfw_linux::route_dump,
+            )
+        },
+        Result::is_ok,
     )
 }
 
@@ -6462,16 +6469,8 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             {
                 return Err(invalid());
             }
-            // A `host:published` accept (the local-destination match on
-            // INPUT, the loopback exclusion on FORWARD) open to every source
-            // (no source network, no interface) names listed ports only.
-            if published
-                && !(ranks.contains(&CheckpointMatch::Source4.details().0)
-                    && !has(CheckpointMatch::ExcludedSource4)
-                    || ranks.contains(&CheckpointMatch::Interface.details().0))
-                && !listed
-            {
-                return Err(invalid());
+            if action == CheckpointAction::Accept {
+                validate_checkpoint_published(expressions, in_forward_chain, family)?;
             }
             // A set narrows the planned subnets and bridges it is emitted
             // with: never without them.
@@ -6569,6 +6568,94 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
     docker_sync::pair_symmetry(objects, &declared_sets).map_err(|_| invalid())?;
     validate_v2_checkpoint_order(objects)?;
     Ok(value)
+}
+
+/// What a saved `host:published` or `docker:*` accept must still carry, as
+/// emitted: its loopback exclusion (by the header on INPUT, the original
+/// destination on FORWARD); the CGNAT exclusion of a `docker:*` accept and of
+/// an IPv4 `host:published` accept that names no source; and, when its
+/// source is open to the internet, individually listed ports. An uplink zone
+/// is told from another interface zone only by that exclusion, so its ports
+/// and the exclusion rest on the checkpoint's digest.
+fn validate_checkpoint_published(
+    expressions: &[serde_json::Value],
+    forward: bool,
+    family: Option<u8>,
+) -> TxResult<()> {
+    use CheckpointMatch as Match;
+    let matches = expressions[..expressions.len() - 1]
+        .iter()
+        .map(|expression| validate_checkpoint_match(expression).map(|found| (found, expression)))
+        .collect::<TxResult<Vec<_>>>()?;
+    let has = |wanted: Match| matches.iter().any(|(found, _)| *found == wanted);
+    let not_loopback = has(Match::NotLoopback4) || has(Match::NotLoopback6);
+    let original_not_loopback =
+        has(Match::OriginalNotLoopback4) || has(Match::OriginalNotLoopback6);
+    // Only a `docker:*` accept of these rules names a link kind.
+    let container = has(Match::BridgeKind);
+    // A FORWARD accept of translated connections that names no translated
+    // destination is a `host:published` one.
+    let published = has(Match::FibLocal)
+        || original_not_loopback
+        || (forward
+            && has(Match::DnatStatus)
+            && !has(Match::Destination4)
+            && !has(Match::Destination6));
+    if !published && !container {
+        return Ok(());
+    }
+    let invalid = || Err(TransactionError::CorruptCheckpoint);
+    if (forward && !original_not_loopback) || (!forward && !not_loopback) {
+        return invalid();
+    }
+    let excluded = has(Match::ExcludedSource4);
+    if container {
+        return if family == Some(4) && !excluded {
+            invalid()
+        } else {
+            Ok(())
+        };
+    }
+    let sources = matches
+        .iter()
+        .filter(|(found, _)| matches!(found, Match::Source4 | Match::Source6))
+        .flat_map(|(_, expression)| checkpoint_networks(&expression["match"]["right"]))
+        .collect::<Vec<_>>();
+    let interfaces = has(Match::Interface);
+    // Every IPv4 address is admitted only beside the CGNAT exclusion, and no
+    // source is written as a `/0`.
+    if (family == Some(4) && !interfaces && !excluded && sources.is_empty())
+        || sources.iter().any(|network| network.prefix_len() == 0)
+    {
+        return invalid();
+    }
+    let private = !sources.is_empty() && sources.iter().all(manyfw_core::is_private_network);
+    let public = excluded || (!interfaces && !private);
+    if public && !expressions.iter().any(checkpoint_lists_ports) {
+        return invalid();
+    }
+    Ok(())
+}
+
+/// The networks of a source match the checkpoint grammar accepted.
+fn checkpoint_networks(value: &serde_json::Value) -> Vec<ipnet::IpNet> {
+    if let Some(set) = value["set"].as_array() {
+        return set.iter().flat_map(checkpoint_networks).collect();
+    }
+    let network = match value.as_str() {
+        Some(address) => address
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(ipnet::IpNet::from),
+        None => value["prefix"]["addr"]
+            .as_str()
+            .and_then(|address| address.parse().ok())
+            .zip(value["prefix"]["len"].as_u64())
+            .and_then(|(address, length)| {
+                ipnet::IpNet::new(address, u8::try_from(length).ok()?).ok()
+            }),
+    };
+    network.into_iter().collect()
 }
 
 /// The schema v2 layout as emitted (#65 stage-2 audit), checked whole on a

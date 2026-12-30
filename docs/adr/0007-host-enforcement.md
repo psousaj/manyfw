@@ -3029,6 +3029,28 @@ record is not this build's to restore, so the boot restore refuses it until
 one plan, Apply, and confirm. A downgrade needs the new rules removed and an
 Apply first.
 
+**Repairs after an independent audit** (no unconditional false admission
+found; contract in the specification):
+
+- A deny with a `cidr:`/`zone:` destination that may hold this host's address
+  does not stop a published connection, which FORWARD sees translated:
+  planning refuses it before a `host:published` allow.
+- A `host:published` allow of every address leaves out IPv4 `100.64.0.0/10`;
+  a `host:self` allow beside it is covered anyway, with a warning naming the
+  ports, so creating a container is never a refusal for that range.
+- A nat dump of a host proven to have no iptables (D9's proof) is empty
+  everywhere; any other read failure stops the planner as it stops Apply.
+- A paused container serves its ports.
+- A main-table route shorter than `/8` or `/16`, outside private space, is a
+  default route. Other tables are not counted (documented limit).
+- The reboot checkpoint requires the loopback exclusions, the CGNAT exclusion
+  where the grammar can tell it is due, and listed ports for a source open to
+  the internet. An uplink zone reads as any interface zone there; its
+  checkpoint rests on the record's digest.
+- A check that does not pass is read once more before it is reported; a
+  foreign drop or reject of published traffic is judged by `forward-check` as
+  by the boot restore (named, not drift).
+
 **Messages.** A missing recovery supervisor now names `sudo manyfw enable`
 (`plan --observe` notes it), and `confirm` says that Tailscale SSH is not
 recognised as a new connection and that `sudo` with `use_pty` hides the
