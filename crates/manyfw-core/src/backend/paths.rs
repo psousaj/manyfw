@@ -139,6 +139,27 @@ pub struct LocalSources {
     /// Not in `networks`; a reader that must not miss a delivery counts them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<ipnet::IpNet>,
+    /// Local delivery only: the interfaces nothing can move traffic onto
+    /// between hooks (see [`fixed_ingress_interfaces`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fixed_ingress: BTreeSet<String>,
+}
+
+/// The observed `tun`, `wireguard`, and `bridge` links. A VRF or an ipvlan
+/// device can take over another device's packets after PREROUTING, so the
+/// ingress interface read there need not be the one the allow names; nothing
+/// does that to one of these (ADR-0007, owner decision 2026-12-30). A link of
+/// any other kind (a `vrf` among them), of no reported kind, enslaved to
+/// another link (a VRF, a bridge), or not observed is not listed.
+pub fn fixed_ingress_interfaces(links: &[crate::host::NetworkInterface]) -> BTreeSet<String> {
+    links
+        .iter()
+        .filter(|link| {
+            link.master.is_none()
+                && matches!(link.kind.as_deref(), Some("tun" | "wireguard" | "bridge"))
+        })
+        .map(|link| link.name.clone())
+        .collect()
 }
 
 impl From<Vec<ipnet::IpNet>> for LocalSources {
@@ -380,6 +401,7 @@ pub fn plan_local_delivery(host: &crate::host::HostNetworkObservation) -> LocalS
         }
     }
     delivery.networks = normalize_networks(delivery.networks);
+    delivery.fixed_ingress = fixed_ingress_interfaces(&host.interfaces.records);
     delivery
 }
 
@@ -601,6 +623,18 @@ pub enum Condition {
         negated: bool,
         names: Vec<String>,
     },
+    /// An interface name match with a trailing wildcard (nft `en*`): the
+    /// input or `output` interface is one of `names` or starts with one of
+    /// `prefixes`.
+    InterfacePattern {
+        output: bool,
+        negated: bool,
+        names: Vec<String>,
+        prefixes: Vec<String>,
+        /// The prefixes come from set elements, which may instead be literal
+        /// names ending in `*`: a name they cover is undecided.
+        literal_possible: bool,
+    },
     ConntrackState {
         negated: bool,
         states: Vec<ConntrackState>,
@@ -676,6 +710,13 @@ pub enum Statement {
     /// Changes neither the packet, nor its verdict, nor where evaluation
     /// continues (counter, log, comment).
     Continue,
+    /// Writes only the packet or connection mark: no address, port,
+    /// interface, or verdict, and evaluation continues. A later unread match
+    /// may depend on it, and a policy route may select on the packet mark:
+    /// this analysis does not follow that. Adapters emit it only for forms
+    /// whose whole text is proven (ADR-0007, Tailscale's `CONNMARK` rules);
+    /// every other mark write is a [`Statement::Rewrite`].
+    Mark,
     Accept,
     Drop,
     Reject,
@@ -1008,6 +1049,40 @@ impl NameSet {
                 )
             }
         }
+    }
+
+    /// [`NameSet::split`] by exact names and name prefixes. `None` for an
+    /// unbounded set split by a prefix (the matching names cannot be
+    /// listed), and for a name covered by a prefix that may be a literal
+    /// name instead (`literal_possible`).
+    fn split_pattern(
+        &self,
+        names: &[String],
+        prefixes: &[String],
+        literal_possible: bool,
+    ) -> Option<(Option<NameSet>, Option<NameSet>)> {
+        if prefixes.is_empty() {
+            return Some(self.split(&names.iter().cloned().collect()));
+        }
+        let NameSet::Only(current) = self else {
+            return None;
+        };
+        let covered = |name: &String| prefixes.iter().any(|prefix| name.starts_with(prefix));
+        if literal_possible
+            && current
+                .iter()
+                .any(|name| covered(name) && !names.contains(name))
+        {
+            return None;
+        }
+        let (inside, outside): (BTreeSet<_>, BTreeSet<_>) = current
+            .iter()
+            .cloned()
+            .partition(|name| names.contains(name) || covered(name));
+        Some((
+            (!inside.is_empty()).then_some(NameSet::Only(inside)),
+            (!outside.is_empty()).then_some(NameSet::Only(outside)),
+        ))
     }
 
     fn intersection(&self, other: &NameSet) -> Option<NameSet> {
@@ -1375,6 +1450,9 @@ struct Allow<'a> {
     /// to this host always arrives on `lo`, so the local-origin path cannot
     /// reach it (see `docs/specs/nftables-by-default.md`, decision 23).
     loopback_excluded: bool,
+    /// An INPUT allow from a zone that lists both interfaces, all exact and
+    /// none `lo`, and subnets of this family (owner decision, 2026-12-30).
+    bounded_zone: bool,
 }
 
 impl<'a> Allow<'a> {
@@ -1590,6 +1668,19 @@ impl<'a> Allow<'a> {
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
             own_translation: None,
+            bounded_zone: matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    source: crate::Selector::Zone(_),
+                    path: PacketPath::Input,
+                    ..
+                }
+            ) && !source_any
+                && interfaces_exact
+                && !source_interfaces.is_empty()
+                && source_interfaces.iter().all(
+                    |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
+                ),
             loopback_excluded: matches!(
                 operation,
                 PlanOperation::EnsureRule {
@@ -1721,7 +1812,26 @@ impl<'a> Allow<'a> {
             verified_dnat: Vec::new(),
             own_translation: Some(nat_id),
             loopback_excluded: false,
+            bounded_zone: false,
         })
+    }
+
+    /// Whether locally generated traffic, which reaches this host looped
+    /// back on `lo`, can never match this INPUT allow: a `docker:` source
+    /// allow (decision 23), or a TCP allow from a zone with interfaces and
+    /// subnets (`bounded_zone`) whose every interface is observed as a link
+    /// that keeps its ingress (see [`fixed_ingress_interfaces`]). TCP only:
+    /// the looped copy of a broadcast or multicast datagram arrives on the
+    /// outgoing interface.
+    fn excludes_local_origin(&self, delivery: Option<&LocalSources>) -> bool {
+        self.loopback_excluded
+            || (self.bounded_zone
+                && self.protocol == Protocol::Tcp
+                && matches!(&self.initial.iif, NameSet::Only(names)
+                if !names.is_empty()
+                    && delivery.is_some_and(|delivery| {
+                        names.is_subset(&delivery.fixed_ingress)
+                    })))
     }
 
     fn has_ports(&self) -> bool {
@@ -2036,11 +2146,23 @@ fn set_notes(items: &[RuleItem], class: &Class) -> Vec<String> {
         .collect()
 }
 
+/// The classes without repeats, those that differ only in their ports joined:
+/// the exact union of the same packets. An undecided match keeps the whole
+/// class on both sides and a later port match splits only one of them, so
+/// without the join the classes of an allow from an interface zone double at
+/// every published port (`! -i <bridge> --dport <port>` on PREROUTING).
 fn dedup(classes: Vec<Class>) -> Vec<Class> {
-    classes
+    let mut joined = BTreeMap::<Class, Vec<(u16, u16)>>::new();
+    for mut class in classes {
+        let ports = std::mem::take(&mut class.ports);
+        joined.entry(class).or_default().extend(ports);
+    }
+    joined
         .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .map(|(class, ports)| Class {
+            ports: normalize_ports(ports),
+            ..class
+        })
         .collect()
 }
 
@@ -2444,6 +2566,94 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// [`Self::split`] by an input or `output` interface name match.
+    fn split_interface(
+        &self,
+        class: &Class,
+        output: bool,
+        negated: bool,
+        names: &[String],
+        prefixes: &[String],
+        literal_possible: bool,
+    ) -> (Option<Class>, Option<Class>) {
+        let opaque = || {
+            (
+                Some(class.clone().undecided()),
+                Some(class.clone().undecided()),
+            )
+        };
+        let comparable = if output {
+            // Only a FORWARD allow's FORWARD and POSTROUTING chains, and an
+            // OUTPUT allow's OUTPUT and POSTROUTING chains, see the output
+            // interface the allow is routed to; everywhere else it stays
+            // opaque, as before it was modelled.
+            (self.decision == Stage::Forward
+                && matches!(self.stage, Stage::Forward | Stage::Postrouting))
+                || (self.decision == Stage::Output
+                    && matches!(self.stage, Stage::Output | Stage::Postrouting))
+        } else {
+            // Locally generated traffic has no ingress interface yet;
+            // forwarded traffic keeps its own through POSTROUTING.
+            self.stage.decides()
+                || self.stage == Stage::Prerouting
+                || (self.stage == Stage::Postrouting && self.decision == Stage::Forward)
+        };
+        if (names.is_empty() && prefixes.is_empty()) || !comparable {
+            return opaque();
+        }
+        let listed = if output { &class.oif } else { &class.iif };
+        let Some((inside, outside)) = listed.split_pattern(names, prefixes, literal_possible)
+        else {
+            return opaque();
+        };
+        let (matching, other) = if negated {
+            (outside, inside)
+        } else {
+            (inside, outside)
+        };
+        if output {
+            let with = |oif: Option<NameSet>| {
+                oif.map(|oif| Class {
+                    oif,
+                    ..class.clone()
+                })
+            };
+            return (with(matching), with(other));
+        }
+        if self.stage == Stage::Prerouting && !self.ingress_may_be_compared() {
+            // Before routing, a VRF or similar device can still change the
+            // ingress interface the allow names: a match proves an overlap
+            // when every packet of the class matches, never a difference.
+            return if matching.is_some() && other.is_none() {
+                (Some(class.clone()), Some(class.clone().undecided()))
+            } else {
+                opaque()
+            };
+        }
+        let exact = self.allow.interfaces_exact;
+        let with = |iif: Option<NameSet>| {
+            iif.map(|iif| Class {
+                iif,
+                uncertain: class.uncertain || !exact,
+                ..class.clone()
+            })
+        };
+        (with(matching), with(other))
+    }
+
+    /// Whether an ingress interface seen before routing is the one the allow
+    /// decides on: it names none, or nothing can move traffic onto the ones
+    /// it names (see [`fixed_ingress_interfaces`]).
+    fn ingress_may_be_compared(&self) -> bool {
+        let NameSet::Only(names) = &self.allow.initial.iif else {
+            return self.allow.initial.iif == NameSet::AllExcept(BTreeSet::new());
+        };
+        self.ruleset
+            .local_delivery
+            .as_ref()
+            .is_some_and(|delivery| names.is_subset(&delivery.fixed_ingress))
+    }
+
     fn split(&self, condition: &Condition, class: &Class) -> (Option<Class>, Option<Class>) {
         let opaque = || {
             (
@@ -2594,65 +2804,18 @@ impl<'a> Exec<'a> {
                 (with(matching), with(other))
             }
             Condition::InputInterface { negated, names } => {
-                // Locally generated traffic has no ingress interface yet;
-                // forwarded traffic keeps its own through POSTROUTING.
-                let comparable = self.stage.decides()
-                    || self.stage == Stage::Prerouting
-                    || (self.stage == Stage::Postrouting && self.decision == Stage::Forward);
-                if names.is_empty() || !comparable {
-                    return opaque();
-                }
-                let listed = names.iter().cloned().collect::<BTreeSet<_>>();
-                let (inside, outside) = class.iif.split(&listed);
-                let (matching, other) = if *negated {
-                    (outside, inside)
-                } else {
-                    (inside, outside)
-                };
-                if self.stage == Stage::Prerouting
-                    && self.allow.initial.iif != NameSet::AllExcept(BTreeSet::new())
-                {
-                    // Before routing, a VRF or similar device can still
-                    // change the ingress interface the allow names.
-                    return one_sided(matching.is_some(), other.is_some());
-                }
-                let exact = self.allow.interfaces_exact;
-                let with = |iif: Option<NameSet>| {
-                    iif.map(|iif| Class {
-                        iif,
-                        uncertain: class.uncertain || !exact,
-                        ..class.clone()
-                    })
-                };
-                (with(matching), with(other))
+                self.split_interface(class, false, *negated, names, &[], false)
             }
             Condition::OutputInterface { negated, names } => {
-                // Only a FORWARD allow's FORWARD and POSTROUTING chains, and
-                // an OUTPUT allow's OUTPUT and POSTROUTING chains, see the
-                // output interface the allow is routed to; everywhere else
-                // it stays opaque, as before it was modelled.
-                let comparable = (self.decision == Stage::Forward
-                    && matches!(self.stage, Stage::Forward | Stage::Postrouting))
-                    || (self.decision == Stage::Output
-                        && matches!(self.stage, Stage::Output | Stage::Postrouting));
-                if names.is_empty() || !comparable {
-                    return opaque();
-                }
-                let listed = names.iter().cloned().collect::<BTreeSet<_>>();
-                let (inside, outside) = class.oif.split(&listed);
-                let (matching, other) = if *negated {
-                    (outside, inside)
-                } else {
-                    (inside, outside)
-                };
-                let with = |oif: Option<NameSet>| {
-                    oif.map(|oif| Class {
-                        oif,
-                        ..class.clone()
-                    })
-                };
-                (with(matching), with(other))
+                self.split_interface(class, true, *negated, names, &[], false)
             }
+            Condition::InterfacePattern {
+                output,
+                negated,
+                names,
+                prefixes,
+                literal_possible,
+            } => self.split_interface(class, *output, *negated, names, prefixes, *literal_possible),
             Condition::ConntrackState { negated, states } => {
                 if states.is_empty() || self.before_conntrack() {
                     return opaque();
@@ -2846,6 +3009,12 @@ impl<'a> Exec<'a> {
     ) -> Option<Class> {
         match statement {
             Statement::Continue => Some(class),
+            Statement::Mark => {
+                let mut next = class;
+                next.marked = true;
+                self.taint.mark = true;
+                Some(next)
+            }
             Statement::Accept => None,
             Statement::Drop | Statement::Reject => {
                 let mut location = self.location(chain, rule.handle);
@@ -3588,10 +3757,12 @@ fn analyze_allow(
         if local_origin && allow.own_translation.is_some() {
             continue;
         }
-        // A `docker:` source INPUT allow names only its bridges: locally
-        // generated traffic, looped back on `lo`, never matches it (#65
-        // stage 5, decision 23).
-        if local_origin && decision == Stage::Input && allow.loopback_excluded {
+        // Locally generated traffic, looped back on `lo`, never matches an
+        // allow limited to other links.
+        if local_origin
+            && decision == Stage::Input
+            && allow.excludes_local_origin(ruleset.local_delivery.as_ref())
+        {
             continue;
         }
         let path_findings = findings.len();
@@ -4862,7 +5033,9 @@ pub(super) fn own_translation_collisions(
                             rewritten = true;
                             None
                         }
-                        Statement::Continue => None,
+                        // Later address, port, and interface matches see the
+                        // same fields, and a mark match is unread anyway.
+                        Statement::Continue | Statement::Mark => None,
                         Statement::Accept
                         | Statement::Drop
                         | Statement::Reject
@@ -5148,6 +5321,25 @@ impl OwnMatch {
                 negated,
                 names: listed,
             } => !self.dstnat && names(&self.oif, *negated, listed),
+            Condition::InterfacePattern {
+                output,
+                negated,
+                names: listed,
+                prefixes,
+                literal_possible,
+            } => {
+                let own = if *output { &self.oif } else { &self.iif };
+                !self.dstnat
+                    && own
+                        .split_pattern(listed, prefixes, *literal_possible)
+                        .is_some_and(|(inside, outside)| {
+                            if *negated {
+                                outside.is_none()
+                            } else {
+                                inside.is_none()
+                            }
+                        })
+            }
             Condition::ConntrackState { .. }
             | Condition::DestinationType { .. }
             // Only drop, reject, accept, and return rules hold one, and those

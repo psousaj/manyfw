@@ -483,6 +483,105 @@ fn iptables_nft_dnat_verification_rejects_earlier_rules_that_may_shadow_the_publ
     }
 }
 
+/// Docker lists one DNAT per publication, each excluding its own network's
+/// bridge, so a host with two networks has another bridge's exclusion before
+/// this publication's rule. The exclusion only narrows that rule: it shadows
+/// unless its protocol, port, or address is disjoint.
+#[test]
+fn iptables_nft_dnat_verification_reads_past_another_networks_bridge_exclusion() {
+    let (mapping, exact, mut interfaces) = iptables_dnat_fixture();
+    interfaces.insert("br-other".to_owned());
+    let verify = |rules: &str| iptables_save_docker_dnat(rules, &mapping, true, &interfaces);
+    for disjoint in [
+        "-A DOCKER ! -i br-other -p tcp -m tcp --dport 18081 -j DNAT --to-destination 172.19.0.2:8080",
+        "-A DOCKER ! -i br-other -p udp -m udp --dport 18080 -j DNAT --to-destination 172.19.0.2:8080",
+    ] {
+        assert!(
+            verify(&iptables_dnat_with_earlier_rule(exact, disjoint)).is_some(),
+            "{disjoint}"
+        );
+    }
+    for shadowing in [
+        "-A DOCKER ! -i br-other -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.19.0.2:8080",
+        "-A DOCKER ! -i br-other -j RETURN",
+        "-A DOCKER ! -i br-other -p tcp -m comment --comment x --dport 18081 -j DROP",
+    ] {
+        assert!(
+            verify(&iptables_dnat_with_earlier_rule(exact, shadowing)).is_none(),
+            "{shadowing}"
+        );
+    }
+    // The publication's own rule never verifies behind that exclusion.
+    assert!(verify(&exact.replace("! -i br-test", "! -i br-other")).is_none());
+}
+
+/// Behind another network's exclusion, a wildcard publication's rule is
+/// reached only when nothing earlier may take its packets: what does not
+/// prove the earlier rule disjoint shadows it, in both families.
+#[test]
+fn a_wildcard_publication_behind_a_foreign_exclusion_stays_shadowed() {
+    for (targets, address, to, other) in [
+        (
+            "172.18.0.2",
+            "198.18.51.1/32",
+            "172.18.0.2:8080",
+            "198.18.51.7/32",
+        ),
+        (
+            "fd00:18::2",
+            "2001:db8::1/128",
+            "[fd00:18::2]:8080",
+            "2001:db8::7/128",
+        ),
+    ] {
+        let (mut mapping, _, mut interfaces) = iptables_dnat_fixture();
+        interfaces.insert("br-other".to_owned());
+        mapping.targets = vec![targets.parse().unwrap()];
+        let verify = |mapping: &DockerNatMapping, address: &str, earlier: &str| {
+            let dump = format!(
+                ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n:elsewhere - [0:0]\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n-A DOCKER ! -i br-other {earlier}\n-A DOCKER {address}! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination {to}"
+            );
+            iptables_save_docker_dnat(&dump, mapping, true, &interfaces).is_some()
+        };
+
+        mapping.host_address = None;
+        assert!(verify(
+            &mapping,
+            "",
+            &format!("-p tcp -m tcp --dport 18081 -j DNAT --to-destination {to}")
+        ));
+        for shadowing in [
+            "-p tcp -m tcp --sport 18081 -j DROP",
+            "-p tcp -m tcp ! --dport 18081 -j DROP",
+            "-p tcp -m multiport --dports 18000,18080 -j DROP",
+            "-p tcp -m multiport --dports 18000:19000 -j DROP",
+            "-p tcp -m tcp --dport 18000:19000 -j DROP",
+            "-g elsewhere",
+            "-p tcp -m tcp --dport 18080 -g elsewhere",
+        ] {
+            assert!(!verify(&mapping, "", shadowing), "{targets}: {shadowing}");
+        }
+        // Another destination address proves nothing for a wildcard
+        // publication, which answers on every local address.
+        let elsewhere = format!("-d {other} -p tcp -m tcp --dport 18080 -j DROP");
+        assert!(!verify(&mapping, "", &elsewhere), "{targets}");
+
+        // It does for a publication bound to one address.
+        let bound = address.split('/').next().unwrap();
+        mapping.host_address = Some(bound.parse().unwrap());
+        let address = format!("-d {address} ");
+        assert!(verify(&mapping, &address, &elsewhere), "{targets}");
+        assert!(
+            !verify(
+                &mapping,
+                &address,
+                &format!("{address}-p tcp -m tcp --dport 18080 -j DROP")
+            ),
+            "{targets}"
+        );
+    }
+}
+
 #[test]
 fn iptables_nft_dnat_verification_rejects_unknown_or_bridge_only_interface_sets() {
     let (mapping, exact, _) = iptables_dnat_fixture();
@@ -4554,6 +4653,74 @@ fn rt_and_hl_are_undecided_matches_and_recent_stays_unread() {
     assert!(!ruleset("-A INPUT -m recent --set --name DEFAULT --rsource\n").fully_read());
 }
 
+/// A TCP 22 allow to this host, from any source of `family`.
+fn ssh_allow(family: manyfw_core::backend::AddressFamily) -> manyfw_core::backend::PlanOperation {
+    use manyfw_core::PortScope;
+    use manyfw_core::backend::{AddressFamily, PacketPath, PlanOperation};
+    let any: ipnet::IpNet = match family {
+        AddressFamily::Ipv4 => "0.0.0.0/0",
+        AddressFamily::Ipv6 => "::/0",
+    }
+    .parse()
+    .unwrap();
+    PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::default(),
+        source_set: None,
+        rule_id: "ssh".into(),
+        source: manyfw_core::Selector::Cidr(any),
+        source_interfaces: Vec::new(),
+        source_subnets: Box::new(vec![any]),
+        destination: manyfw_core::Selector::Host("local-host".into()),
+        priority: 1,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: PacketPath::Input,
+        family,
+        action: manyfw_core::Action::Allow,
+        protocol: manyfw_core::Protocol::Tcp,
+        ports: PortScope::Specific(vec![manyfw_core::PortRange { start: 22, end: 22 }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-input-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+    }
+}
+
+/// `connmark` is read as undecided, like `mark`: it never proves that a rule
+/// does or does not match.
+#[test]
+fn a_connmark_match_never_clears_an_allow() {
+    use manyfw_core::backend::{AddressFamily, ForeignRuleset, analyze_foreign_state};
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        let analyse = |rules: &str| {
+            let ruleset = ForeignRuleset {
+                statements_observed: true,
+                chains: structured::legacy_chains(
+                    &format!("*filter\n:INPUT ACCEPT [0:0]\n{rules}COMMIT\n"),
+                    family,
+                )
+                .expect("the dump parses"),
+                ..ForeignRuleset::default()
+            };
+            assert!(ruleset.fully_read(), "{rules}");
+            analyze_foreign_state(&[ssh_allow(family)], &[], Some(&ruleset)).refusal()
+        };
+        for rules in [
+            "-A INPUT -m connmark --mark 0x1 -j DROP\n",
+            "-A INPUT -m connmark ! --mark 0x1 -j ACCEPT\n-A INPUT -j DROP\n",
+        ] {
+            let refusal = analyse(rules).unwrap_or_else(|| panic!("{family:?}: {rules}"));
+            assert!(refusal.contains("may conflict"), "{refusal}");
+        }
+        assert_eq!(analyse("-A INPUT -m connmark --mark 0x1 -j ACCEPT\n"), None);
+    }
+}
+
 /// A `set` or `map` statement may end rule evaluation (its embedded limit is
 /// exceeded, or the element cannot be added), so what follows it in the rule
 /// is conditional: read as an undecided match, never as a no-op (audit M1).
@@ -4967,4 +5134,319 @@ fn what_a_quota_has_used_does_not_break_a_capture() {
         super::canonical_listing(&listing(100, 5)),
         super::canonical_listing(&listing(200, 5))
     );
+}
+
+/// Tailscale's two `CONNMARK` rules and the wildcard interface names nft
+/// lists.
+mod tailscale_marks_and_interface_patterns {
+    use super::super::structured::{IptablesNftDumps, nft_foreign_ruleset};
+    use manyfw_core::backend::{Condition, RuleItem, Statement};
+    use serde_json::{Value, json};
+
+    const RESTORE: &str = "-A PREROUTING -m conntrack --ctstate RELATED,ESTABLISHED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000";
+    const SAVE: &str = "-A OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000";
+
+    fn xt(kind: &str, name: &str) -> Value {
+        json!({"xt": {"type": kind, "name": name}})
+    }
+
+    fn restore_listed() -> Vec<Value> {
+        vec![
+            xt("match", "conntrack"),
+            xt("match", "connmark"),
+            json!({"counter": {"packets": 3, "bytes": 180}}),
+            xt("target", "CONNMARK"),
+        ]
+    }
+
+    fn save_listed() -> Vec<Value> {
+        vec![
+            xt("match", "conntrack"),
+            json!({"match": {"op": "!=", "left": {"&": [{"meta": {"key": "mark"}}, 16_711_680]}, "right": 0}}),
+            json!({"counter": {"packets": 0, "bytes": 0}}),
+            xt("target", "CONNMARK"),
+        ]
+    }
+
+    /// One rule of the `table`'s chain `chain`: its listed expressions and
+    /// its dump line.
+    struct Rule {
+        chain: &'static str,
+        listed: Vec<Value>,
+        line: String,
+    }
+
+    fn rules() -> Vec<Rule> {
+        vec![
+            Rule {
+                chain: "PREROUTING",
+                listed: restore_listed(),
+                line: RESTORE.into(),
+            },
+            Rule {
+                chain: "OUTPUT",
+                listed: save_listed(),
+                line: SAVE.into(),
+            },
+        ]
+    }
+
+    /// Which of the rules are read as mark writes only. `dumped` are the
+    /// dump's lines; `None` is no dump at all.
+    fn proven(
+        family: &str,
+        table: &str,
+        priority: i32,
+        rules: &[Rule],
+        dumped: Option<Vec<String>>,
+    ) -> Vec<bool> {
+        let mut entries = vec![json!({"table": {"family": family, "name": table}})];
+        for (chain, hook) in [("PREROUTING", "prerouting"), ("OUTPUT", "output")] {
+            entries.push(
+                json!({"chain": {"family": family, "table": table, "name": chain,
+                "type": "filter", "hook": hook, "prio": priority, "policy": "accept"}}),
+            );
+        }
+        for (handle, rule) in rules.iter().enumerate() {
+            entries.push(
+                json!({"rule": {"family": family, "table": table, "chain": rule.chain,
+                "handle": handle, "expr": rule.listed}}),
+            );
+        }
+        let dump = dumped.map(|lines| {
+            let lines: String = lines
+                .iter()
+                .flat_map(|line| ["[0:0] ", line.as_str(), "\n"])
+                .collect();
+            format!("*{table}\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n{lines}COMMIT\n")
+        });
+        let dumps = IptablesNftDumps {
+            ipv4: dump.clone().filter(|_| family == "ip"),
+            ipv6: dump.filter(|_| family == "ip6"),
+        };
+        let ruleset = nft_foreign_ruleset(&json!({"nftables": entries}), &dumps);
+        let mark = [RuleItem::Statement(Statement::Mark)];
+        rules
+            .iter()
+            .map(|rule| {
+                let chain = ruleset
+                    .chains
+                    .iter()
+                    .find(|chain| chain.name == rule.chain)
+                    .unwrap();
+                let position = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| other.chain == rule.chain)
+                    .position(|(_, other)| std::ptr::eq(other, rule))
+                    .unwrap();
+                chain.rules[position].items == mark
+            })
+            .collect()
+    }
+
+    fn lines(rules: &[Rule]) -> Vec<String> {
+        rules.iter().map(|rule| rule.line.clone()).collect()
+    }
+
+    #[test]
+    fn the_exact_tailscale_rules_are_mark_writes_in_both_families() {
+        for family in ["ip", "ip6"] {
+            let rules = rules();
+            assert_eq!(
+                proven(family, "mangle", -150, &rules, Some(lines(&rules))),
+                [true, true],
+                "{family}"
+            );
+            assert_eq!(proven(family, "mangle", -150, &rules, None), [false, false]);
+            // Another table or priority.
+            assert_eq!(
+                proven(family, "raw", -150, &rules, Some(lines(&rules))),
+                [false, false]
+            );
+            assert_eq!(
+                proven(family, "mangle", -149, &rules, Some(lines(&rules))),
+                [false, false]
+            );
+            // The frontend lists another number of rules.
+            let mut extra = lines(&rules);
+            extra.push(RESTORE.into());
+            assert_eq!(
+                proven(family, "mangle", -150, &rules, Some(extra)),
+                [false, false]
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_dump_line_keeps_the_connmark_rule_a_rewrite() {
+        for family in ["ip", "ip6"] {
+            for (index, from, to) in [
+                (0, "--nfmask 0xff0000", "--nfmask 0xffff0000"),
+                (0, "--ctmask 0xff0000", "--ctmask 0xffffffff"),
+                (0, "--mark 0x0/0xff0000", "--mark 0x0/0xffff00"),
+                (0, "! --mark", "--mark"),
+                (0, "RELATED,ESTABLISHED", "NEW,RELATED,ESTABLISHED"),
+                (0, "--restore-mark", "--save-mark"),
+                (0, "--restore-mark", "--set-xmark 0x80000/0xff0000"),
+                (0, " --ctmask 0xff0000", ""),
+                (0, "-m conntrack", "-i tailscale0 -m conntrack"),
+                (
+                    0,
+                    "--nfmask 0xff0000 --ctmask 0xff0000",
+                    "--ctmask 0xff0000 --nfmask 0xff0000",
+                ),
+                (1, "--ctstate NEW", "--ctstate NEW,ESTABLISHED"),
+                (1, "-m mark !", "-m mark"),
+                (1, "--save-mark", "--restore-mark"),
+                (1, "--nfmask 0xff0000", "--nfmask 0xffffffff"),
+                (1, "--ctmask 0xff0000", "--ctmask 0xffff0000"),
+            ] {
+                let rules = rules();
+                let mut dumped = lines(&rules);
+                assert!(dumped[index].contains(from), "{from}");
+                dumped[index] = dumped[index].replacen(from, to, 1);
+                assert!(
+                    !proven(family, "mangle", -150, &rules, Some(dumped))[index],
+                    "{family}: {from} -> {to}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_listing_that_differs_from_the_exact_shape_is_not_proven() {
+        for family in ["ip", "ip6"] {
+            let extra = json!({"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}});
+            let narrower = json!({"match": {"op": "!=", "left": {"&": [{"meta": {"key": "mark"}}, 65_280]}, "right": 0}});
+            type Change = fn(&mut Vec<Value>, &Value);
+            let changes: [(usize, Change, &Value); 3] = [
+                (0, |listed, extra| listed.insert(0, extra.clone()), &extra),
+                (1, |listed, extra| listed.insert(0, extra.clone()), &extra),
+                (
+                    1,
+                    |listed, narrower| listed[1] = narrower.clone(),
+                    &narrower,
+                ),
+            ];
+            for (index, change, value) in changes {
+                let mut rules = rules();
+                change(&mut rules[index].listed, value);
+                let dumped = lines(&rules);
+                assert!(!proven(family, "mangle", -150, &rules, Some(dumped))[index]);
+            }
+            // Each form on the other's chain.
+            let mut swapped = rules();
+            swapped[0].chain = "OUTPUT";
+            swapped[0].line = RESTORE.replace("-A PREROUTING", "-A OUTPUT");
+            swapped[1].chain = "PREROUTING";
+            swapped[1].line = SAVE.replace("-A OUTPUT", "-A PREROUTING");
+            let dumped = lines(&swapped);
+            assert_eq!(
+                proven(family, "mangle", -150, &swapped, Some(dumped)),
+                [false, false]
+            );
+            // The line proves only the rule at its own position.
+            let mut two = vec![Rule {
+                chain: "PREROUTING",
+                listed: restore_listed(),
+                line: RESTORE.replace("--restore-mark", "--save-mark"),
+            }];
+            two.extend(rules().into_iter().take(1));
+            let dumped = lines(&two);
+            assert_eq!(
+                proven(family, "mangle", -150, &two, Some(dumped)),
+                [false, true]
+            );
+        }
+    }
+
+    fn interface_items(key: &str, op: &str, right: Value) -> Vec<RuleItem> {
+        let listing = json!({"nftables": [
+            {"chain": {"family": "inet", "table": "t", "name": "c", "type": "filter",
+                "hook": "prerouting", "prio": -150, "policy": "accept"}},
+            {"rule": {"family": "inet", "table": "t", "chain": "c", "handle": 1, "expr": [
+                {"match": {"op": op, "left": {"meta": {"key": key}}, "right": right}}]}},
+        ]});
+        nft_foreign_ruleset(&listing, &IptablesNftDumps::default()).chains[0].rules[0]
+            .items
+            .clone()
+    }
+
+    fn pattern(output: bool, negated: bool, names: &[&str], prefixes: &[&str]) -> Vec<RuleItem> {
+        vec![RuleItem::Match(Condition::InterfacePattern {
+            output,
+            negated,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
+            literal_possible: false,
+        })]
+    }
+
+    /// A pattern read from a set, whose elements nft may print unescaped.
+    fn set_pattern(
+        output: bool,
+        negated: bool,
+        names: &[&str],
+        prefixes: &[&str],
+    ) -> Vec<RuleItem> {
+        let mut items = pattern(output, negated, names, prefixes);
+        let [
+            RuleItem::Match(Condition::InterfacePattern {
+                literal_possible, ..
+            }),
+        ] = items.as_mut_slice()
+        else {
+            unreachable!("pattern builds one interface pattern");
+        };
+        *literal_possible = true;
+        items
+    }
+
+    #[test]
+    fn a_trailing_asterisk_is_a_prefix_and_an_escaped_one_is_literal() {
+        // Inside a set nothing proves the escape, so `en*` may be literal.
+        assert_eq!(
+            interface_items("iifname", "==", json!({"set": ["en*", "eth*"]})),
+            set_pattern(false, false, &[], &["en", "eth"])
+        );
+        assert_eq!(
+            interface_items("iifname", "!=", json!({"set": ["en*"]})),
+            set_pattern(false, true, &[], &["en"])
+        );
+        assert_eq!(
+            interface_items("iifname", "!=", json!("en*")),
+            pattern(false, true, &[], &["en"])
+        );
+        assert_eq!(
+            interface_items("oifname", "==", json!({"set": ["lo", "wg*", "a\\*"]})),
+            set_pattern(true, false, &["lo", "a*"], &["wg"])
+        );
+        assert_eq!(
+            interface_items("iifname", "==", json!("en\\*")),
+            vec![RuleItem::Match(Condition::InputInterface {
+                negated: false,
+                names: vec!["en*".into()],
+            })]
+        );
+        for unread in [
+            json!("*"),
+            json!("e*n"),
+            json!("en**"),
+            json!("*en"),
+            json!("e*n*"),
+            json!("en\\**"),
+            json!("@uplinks"),
+            json!({"set": ["en*", "*"]}),
+        ] {
+            let items = interface_items("iifname", "==", unread.clone());
+            assert!(
+                matches!(
+                    items.as_slice(),
+                    [RuleItem::Match(Condition::Opaque { .. })]
+                ),
+                "{unread}: {items:?}"
+            );
+        }
+    }
 }

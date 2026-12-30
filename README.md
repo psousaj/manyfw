@@ -7,7 +7,7 @@ exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
-> [v0.6.0](https://github.com/psousaj/manyfw/releases/tag/v0.6.0), runs the
+> [v0.6.1](https://github.com/psousaj/manyfw/releases/tag/v0.6.1), runs the
 > opt-in **experimental** Apply (`--experimental`) on real hosts such as a VPS:
 > a RouterOS-style policy (schema v2: INPUT, FORWARD, OUTPUT, IPv4 NAT,
 > `docker:` sources) planned from the live host in one step
@@ -17,6 +17,10 @@ UFW and firewalld instead of overwriting their rules.
 > Apply to marked disposable QEMU/KVM guests). It is experimental software: read [Experimental Apply](#experimental-apply)
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
+>
+> **New in v0.6.1:** plans on hosts with Tailscale and Docker (iptables 1.8.11,
+> containers on several networks or on the host's network); see the
+> [known limits](docs/adr/0007-host-enforcement.md#2026-12-30-tailscale-and-docker-hosts).
 >
 > **New in v0.6.0:** `enable`, `disable` and `status`, restoring the confirmed
 > policy at boot, checks against locking yourself out, and Apply beside UFW,
@@ -68,7 +72,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.6.0                  # a specific release
+bash scripts/install.sh 0.6.1                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo

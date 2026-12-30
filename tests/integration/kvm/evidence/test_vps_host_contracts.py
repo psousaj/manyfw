@@ -449,6 +449,7 @@ class HelperTests(unittest.TestCase):
         ):
             result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
 note() {{ :; }}; wait_ssh() {{ :; }}; expect_applied() {{ APPLY_ID=x; }}; wait_state() {{ :; }}
+wait_until() {{ :; }}
 dry_verdict() {{ VERDICT={verdict}; }}
 session_rc() {{ echo {confirmed}; }}
 run() {{ :; }}
@@ -458,6 +459,32 @@ echo held
 """)
             self.assertEqual("held" in result.stdout, passes,
                              (verdict, expected, probe, confirmed, result.stderr))
+
+    def test_a_refused_change_is_judged_only_once_it_is_over(self):
+        common = KVM / 'lib' / 'vps-common.sh'
+        # The poll from which Apply's result is readable, and the one from
+        # which no transaction is live. `wait_ssh` got through at once.
+        for readable, ended, judged in (
+            (1, 3, "judged at poll 3"),
+            (3, 1, "judged at poll 3"),
+            (1, 999, None),
+            (999, 1, None),
+        ):
+            result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
+{shell_function(common, 'try_until')}
+{shell_function(common, 'wait_until')}
+scaled() {{ echo "$1"; }}; sleep() {{ SECONDS=$((SECONDS + 10)); }}
+die() {{ echo "$*" >&2; exit 1; }}
+SESSION=/session polls=0
+groot() {{ polls=$((polls + 1)); ((polls >= {readable})); }}
+no_pending_transaction() {{ ((polls >= {ended})); }}
+note() {{ :; }}; wait_ssh() {{ :; }}; wait_state() {{ :; }}
+expect_applied() {{ echo "judged at poll $polls"; APPLY_ID=x; }}
+dry_verdict() {{ VERDICT=refused; }}; run() {{ :; }}; probe() {{ false; }}
+simulate name policy refused run probe
+""")
+            self.assertEqual(result.returncode == 0, judged is not None, result.stderr)
+            self.assertEqual(result.stdout.strip(), judged or "", (readable, ended))
 
     def test_a_dnat_to_a_listening_local_address_applies_without_the_override(self):
         for verdict, connects, diagnostic, passes in (

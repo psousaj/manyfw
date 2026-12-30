@@ -134,6 +134,7 @@ pub(crate) fn interfaces(sys_root: &Path) -> Result<Vec<NetworkInterface>, HostS
             .ok()
             .and_then(|value| u32::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok());
         records.push(NetworkInterface {
+            master: None,
             index,
             name,
             administrative_state: flags.map_or(InterfaceState::Unknown, |value| {

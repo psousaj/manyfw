@@ -489,6 +489,16 @@ publication, or a container target.
   destination the live routes may deliver here without the INPUT operation
   for the same rule, family, and destination; `forward-check` reports it as
   drift.
+- **A TCP allow from a bridge zone to this host** (owner decision,
+  2026-12-30). A TCP INPUT allow from a `zone:` that lists interfaces and
+  subnets, each interface an exact name (not `lo`) observed as a `bridge`,
+  `tun`, or `wireguard` link with no master, is not analysed on the locally
+  generated path (OUTPUT, POSTROUTING, and the looped-back PREROUTING and
+  INPUT): that traffic arrives on `lo`. So Docker's `nat OUTPUT` translation
+  and the masquerades do not refuse it. PREROUTING and INPUT are analysed for
+  the interfaces as before. UDP, `cidr:`, a zone without subnets, and an
+  unproven link keep the full analysis. It admits every host on the zone's
+  interfaces and subnets, every container of a Docker network included.
 - **Published services.** A FORWARD rule to a published Docker service
   matches the conntrack original publication (`ct status dnat`, `ct
   original` host address when named, `ct original proto-dst`). A FORWARD
@@ -521,12 +531,39 @@ publication, or a container target.
   FORWARD drop passes no bridge: a wildcard publication stays unverified for
   it, as before. A FORWARD *drop* never names the bridge or the target, so a
   recreated, readdressed, or re-networked container cannot escape it.
+  **Documented limit (owner decision, 2026-12-30; follow-up planned):** an
+  *allow* is pinned to the observed container addresses. After a redeploy or
+  reboot that changes one, the port is closed to the allowed sources until a
+  new plan and Apply; `status` and `forward-check` report the drift, and
+  docker-sync does not repair it.
+  For a container on several networks, Docker translates a publication to one
+  of its addresses: exactly one must have a verified DNAT, with no other
+  translation of that protocol and port, and it is the only target. Otherwise
+  the refusal is `dnat unverified: ...` and names why.
 - **Host-network containers.** A container in the host network namespace
+  (mode `host`, or a `container:` chain that reaches such a container)
   listens on this host's own addresses; an allow to it would be a host-wide
   INPUT allow of those ports with no evidence of which listeners are the
   container's. It is refused: name `host:self` (with the ports) for an
   intentionally host-wide rule. A drop to such a container is planned on
-  INPUT.
+  INPUT (schema v1 plans none, so it refuses a `docker:` rule of either
+  action naming one). Such a container publishes nothing through Docker, so
+  it does not make Docker's publications incomplete for any other rule or
+  for a deny default (owner decision, 2026-12-30): that holds only when no
+  container in the host's namespace has a publication endpoint or an address,
+  and every container's namespace can be told. Every other gap still refuses,
+  beside it too. A `docker:` rule is refused when a container of its identity
+  has a namespace that cannot be told (an unread mode, or a `container:`
+  chain that is unresolved, cycles, or disagrees with `/proc`). Replicas not
+  exited, created, or dead count, paused and restarting ones included. The
+  plan names these containers in a notice: their ports are this host's
+  ports, governed by `host:self` INPUT rules and by the default where no
+  rule matches. Which ports they listen on is not observed or claimed.
+  A `docker:` drop on INPUT depends on live Docker like a FORWARD one: Apply
+  and the dry run refuse changed containers, and `forward-check` (and
+  `status`) report `drifted` when a replica moved into the host's namespace
+  without an INPUT drop, or a service with one now publishes a port that no
+  drop covers.
 - ADR-0007 4.3: a destination zone that lists only interfaces names every
   address, this host's own among them, and INPUT cannot match an output
   interface; the rule is refused (name `host:` instead, or add subnets).
@@ -690,9 +727,11 @@ neither). Apply and `apply --dry-run`:
   empty, accepting built-in chain that iptables-nft never created may
   appear in the dump only), the same rules in the same order, and in each
   the same predicates (addresses, interfaces, protocol, ports, the
-  address-type guard, connection state, comments, extensions and targets,
-  each as the listing shows it: native, or an `xt` match or target by
-  name). Otherwise Apply refuses and `forward-check` reports `unknown`. The
+  address-type guard, connection state, the packet mark, comments,
+  extensions and targets, each as the listing shows it: native, or an `xt`
+  match or target by name; a native `meta mark` match must have the dump's
+  `-m mark` value, mask and negation). Otherwise Apply refuses and
+  `forward-check` reports `unknown`. The
   search for other translations of a published port reads it by verdict: a
   translation to the publication's own container target and port by another
   manager is the same service and does not refuse a drop (v1 and v2, as

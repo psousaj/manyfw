@@ -218,3 +218,93 @@ fn a_docker_source_plan_keeps_the_strict_revalidation() {
     let error = crate::revalidate_forward_docker(&bundle, &partial).unwrap_err();
     assert!(error.contains("cannot be observed completely"), "{error}");
 }
+
+/// A host-network container publishes nothing through Docker (owner decision
+/// 2026-12-30): Apply's revalidations accept its limitation as the planner
+/// does, and still refuse it beside any other gap.
+#[test]
+fn the_deny_default_closures_are_revalidated_with_a_host_network_container() {
+    let input = schema_v2_input();
+    let plan = Planner::plan(&input);
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan,
+        owned_state_binding: None,
+    };
+    let transaction = crate::bound_transaction_plan(
+        &bundle,
+        "owned-state",
+        "mfw-hostnet".into(),
+        "fingerprint".into(),
+        60,
+    )
+    .unwrap();
+    let mut live = input.observation.docker();
+    let mut hosted: ContainerObservation = manyfw_core::fixtures::container_with_endpoint(
+        "hosted",
+        1,
+        manyfw_core::docker::PublicationMechanism::Nat,
+    );
+    hosted.observed_endpoints.clear();
+    hosted.network_mode = manyfw_core::docker::NetworkMode::Host;
+    live.containers.push(hosted);
+    live.limitations
+        .push(Limitation::HostNetworkRequiresHostDiscovery);
+    assert!(docker_observed_completely(&live, false));
+    crate::revalidate_forward_docker(&bundle, &live).unwrap();
+    validate_closure_inventory(&transaction, &live).unwrap();
+    for gap in GAPS
+        .iter()
+        .filter(|gap| gap.0 != "host network needs host discovery")
+    {
+        let gapped = with_gap(&live, gap);
+        assert!(!docker_observed_completely(&gapped, false), "{}", gap.0);
+        assert!(
+            crate::revalidate_forward_docker(&bundle, &gapped).is_err(),
+            "{}",
+            gap.0
+        );
+        assert!(
+            validate_closure_inventory(&transaction, &gapped).is_err(),
+            "{}",
+            gap.0
+        );
+    }
+}
+
+/// A drop planned on INPUT for a host-network `docker:web` is compared with
+/// the live containers like a FORWARD one: redeployed bridged with a
+/// published port, the plan is stale.
+#[test]
+fn a_drop_planned_on_input_revalidates_docker_before_apply() {
+    use crate::nft_apply::tests_docker_drops::web_deny;
+    let mut published = manyfw_core::fixtures::container_with_endpoint(
+        "web",
+        8201,
+        manyfw_core::docker::PublicationMechanism::Nat,
+    );
+    published.logical_identity.as_mut().unwrap().value = "docker:web".into();
+    let mut hosted = published.clone();
+    hosted.observed_endpoints.clear();
+    hosted.network_mode = manyfw_core::docker::NetworkMode::Host;
+    let input = web_deny(vec![hosted]);
+    let bytes = bind(&input);
+    let planned = input.observation.docker();
+    let mut redeployed = planned.clone();
+    redeployed.containers = vec![published];
+    redeployed.limitations.clear();
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan: Planner::plan(&input),
+        owned_state_binding: None,
+    };
+    crate::revalidate_forward_docker(&bundle, &planned).unwrap();
+    assert!(crate::revalidate_forward_docker(&bundle, &redeployed).is_err());
+    let probe = RecordingProbe::new(planned);
+    let report = dry_run_apply(&probe, true, 60, || Ok(bytes.clone())).unwrap();
+    assert_eq!(report.status, "would_apply");
+    assert_eq!(probe.calls(), FORWARD_CALLS);
+    let probe = RecordingProbe::new(redeployed);
+    let error = refusal(dry_run_apply(&probe, true, 60, || Ok(bytes.clone())));
+    assert_eq!(error.check, "forward_docker_revalidation");
+}

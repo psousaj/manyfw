@@ -307,6 +307,11 @@ pub struct NetworkInterface {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The index of the link this one is enslaved to (`IFLA_MASTER`: a bridge,
+    /// a VRF, a bond); omitted when it has none. Read by the netlink reader,
+    /// the only source that reports a `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

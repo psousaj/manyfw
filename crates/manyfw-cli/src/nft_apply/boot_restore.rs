@@ -879,6 +879,8 @@ fn before_network(
         networks: known,
         unknown: now.unknown.clone(),
         unresolved: Vec::new(),
+        // A tunnel device need not exist yet.
+        fixed_ingress: Default::default(),
     }
 }
 

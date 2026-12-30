@@ -597,6 +597,7 @@ fn a_new_apply_refuses_a_stale_docker_source_network() {
     let links = |index: u32| -> LiveLinks {
         Ok((
             vec![manyfw_core::host::NetworkInterface {
+                master: None,
                 index,
                 name: "br-0123456789ab".into(),
                 administrative_state: manyfw_core::host::InterfaceState::Up,
@@ -1068,6 +1069,7 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
     let links = |index: u32| -> LiveLinks {
         Ok((
             vec![manyfw_core::host::NetworkInterface {
+                master: None,
                 index,
                 name: "br-0123456789ab".into(),
                 administrative_state: manyfw_core::host::InterfaceState::Up,
@@ -1258,6 +1260,7 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
     let links = || -> LiveLinks {
         Ok((
             vec![manyfw_core::host::NetworkInterface {
+                master: None,
                 index: 101,
                 name: "br-0123456789ab".into(),
                 administrative_state: manyfw_core::host::InterfaceState::Up,
@@ -1645,6 +1648,7 @@ fn after_a_reboot_the_forward_exemption_follows_only_the_proven_source_bridges()
             bridges
                 .iter()
                 .map(|(index, name, _)| manyfw_core::host::NetworkInterface {
+                    master: None,
                     index: *index,
                     name: (*name).into(),
                     administrative_state: manyfw_core::host::InterfaceState::Up,

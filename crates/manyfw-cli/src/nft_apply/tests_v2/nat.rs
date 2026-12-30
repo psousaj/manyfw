@@ -659,6 +659,7 @@ fn a_new_apply_repeats_the_docker_rule_for_every_dstnat() {
     let dnat = operations(DNAT_GOLDEN);
     let redirect = operations(REDIRECT_GOLDEN);
     let link = |name: &str| manyfw_core::host::NetworkInterface {
+        master: None,
         index: 2,
         name: name.into(),
         administrative_state: manyfw_core::host::InterfaceState::Up,

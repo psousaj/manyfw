@@ -538,7 +538,8 @@ pub fn explain(
                 .logical_identity
                 .as_ref()
                 .is_some_and(|observed| observed.value == identity)
-                && container.network_mode == docker::NetworkMode::Host
+                && crate::backend::network_namespace(container, &docker.containers)
+                    == crate::backend::NetworkNamespace::Host
                 && container.observed_endpoints.is_empty()
         })
     }) {

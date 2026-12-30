@@ -369,9 +369,13 @@ re-injection needs the namespace's device topology and policy routing, which
 the observation does not collect; failing closed would put every FORWARD
 rule on every INPUT path and refuse every allow on a Docker host. Hosts with
 VRF devices, AnyIP routes outside the local table, or looped veth pairs are
-outside the supported scope. A PREROUTING interface match still never proves
-the traffic differs (a VRF can change the ingress interface), and proves an
-overlap only when the allow names no interface or all of it matches.
+outside the supported scope. A PREROUTING interface match proves the traffic
+differs only when every interface the allow names is an observed `tun`,
+`wireguard`, or `bridge` link with no master (owner decision, 2026-12-30; a VRF can change the ingress
+interface of others), and otherwise proves an overlap only when the allow
+names no interface or all of it matches. A trailing `*` in an nft interface
+name is a prefix and `\*` a literal asterisk; an allow naming no interface
+is never disjoint from a prefix.
 
 **5. Docker, iptables mode (modelled).** Derived from moby's
 `iptabler`/`nftabler` goldens and the KVM capture. The nat `PREROUTING` and
@@ -420,13 +424,16 @@ security 50), and followed like nftables chains.
 comments change nothing. `limit`, `quota`, `meter`, and nftables `set` and
 `map` updates are undecided matches (an update ends the rule when its embedded
 limit is exceeded or the element cannot be added; corrected 2026-12-24). xtables matches `addrtype`, `conntrack`, `state`,
-`comment`, `limit`, `mark`, and `hl` never hotdrop; `tcp`, `udp`, `icmp`,
+`comment`, `limit`, `mark`, `connmark`, and `hl` never hotdrop; `tcp`, `udp`, `icmp`,
 `icmp6`, `multiport`, and `rt` hotdrop only a truncated or malformed header
 (`rt` and `hl`, both undecided, since the owner decision of 2026-12-24), which
 conntrack classifies `invalid` (outside the TCP/UDP scope above; an ICMP
 allow is analysed in every state, and those matches carry the protocol
 dependency the allow's own protocol decides). A rule made only of matches
-and no-op statements is skipped whatever it matches.
+and no-op statements is skipped whatever it matches. Tailscale's two
+`CONNMARK` rules, proven from the correlated dump, write only marks
+([ADR-0007](../adr/0007-host-enforcement.md#2026-12-30-tailscale-and-docker-hosts));
+every other `CONNMARK` rule is a rewrite.
 
 ### Schema v2 FORWARD allows (#65 stage 2)
 
@@ -544,8 +551,10 @@ forwards the traffic and is not this finding. Unknown local addresses make
 every `dnat` count as local. Provably disjoint translations (another port or
 protocol, another destination network, a local destination type, as
 Docker's own DNAT is) are admitted; an input interface is not disjoint
-before routing (a VRF can change it, decision 1's rule for allows), so a
-redirect on another interface is still refused. OUTPUT carries locally
+before routing (a VRF can change it, decision 1's rule for allows, narrowed
+on 2026-12-30 for allows that name only `tun`, `wireguard`, or `bridge`
+links), so a redirect on another interface is still refused for a deny that
+names none of those. OUTPUT carries locally
 generated traffic, which never reaches FORWARD. A FORWARD deny *default*
 leaves redirected traffic to the INPUT deny default of the same layout.
 
@@ -567,7 +576,11 @@ so the allow's domain is the DNAT's; the analysis gives the allow's traffic
 every input interface but B. Apply and `forward-check` refuse (drift) a live
 DNAT excluding other interfaces than the reviewed allow, and the planner
 refuses an allow whose source interfaces are all excluded (it admits
-nothing). A wildcard publication still needs its local-destination proof,
+nothing). Docker lists one DNAT per publication, so an earlier `DOCKER`
+rule may exclude another network's bridge: it is not this publication's,
+and it shadows it only when its protocol, port, and address are not
+provably disjoint (the native listing was already read so). A wildcard
+publication still needs its local-destination proof,
 and a drop matching only a literal destination this host does not deliver
 locally (Docker's direct-routing drop of the container address) is disjoint
 from its traffic only when this host's addresses and local routes are known.
@@ -878,6 +891,10 @@ Soundness: the rule reads publications, container addresses, and networks,
 never identities; an unidentified container's are read like any other's,
 and every failure to read them is a diagnostic of its own that still
 refuses, so the containers the rule checks are every container there is.
+Host-network containers are no gap either (owner decision, 2026-12-30,
+[ADR-0007](../adr/0007-host-enforcement.md#2026-12-30-tailscale-and-docker-hosts)):
+they publish nothing and have no container address. The rule reads no host
+listener, theirs or any other process's.
 
 **22. Own NAT past an own deny (fail closed; owner decision, #65 stage-4
 audit, H1).** ManyFW's dstnat chain runs on PREROUTING, before its INPUT
@@ -967,9 +984,11 @@ INPUT, arriving on the bridge) is analysed as for any allow. Soundness: a
 packet a local process sends to a local address takes the local route, whose
 device is the loopback device, and is received with that device as its
 input interface; VRF devices, which change that, are outside the supported
-scope (decision 4). The refinement is scoped to `docker:` sources (the shape
-this stage adds); a `zone:` with the same subnet and interfaces keeps
-decision 2 as before.
+scope (decision 4). The refinement was scoped to `docker:` sources (the shape
+this stage adds). *Owner decision, 2026-12-30:* it also holds for a TCP allow
+from a zone with subnets whose every interface is an exact name, not `lo`,
+observed as a `bridge`, `tun`, or `wireguard` link with no master (ADR-0007);
+every other `zone:` keeps decision 2.
 
 Real captures (`v2_docker_sources_on_the_real_captures`, KVM run
 47245246082, docker0's `172.17.0.0/16` as the source): Docker's masquerade

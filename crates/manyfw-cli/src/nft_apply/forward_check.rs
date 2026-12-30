@@ -1,9 +1,9 @@
 use super::{
     ForwardDrift, LiveLinks, NftBackend, STORE, SourceSetCheck, TxResult, backend_error,
-    check_allow_bridges, check_forward_docker_targets_with, check_forward_exemptions_in,
-    check_source_set_networks_in, discover_live_docker, plan_has_docker_sources,
-    plan_has_forward_rules, recovery_directory_metadata, source_links::live_source_links,
-    verify_forward_nat,
+    check_allow_bridges, check_docker_drops, check_forward_docker_targets_with,
+    check_forward_exemptions_in, check_source_set_networks_in, discover_live_docker,
+    plan_has_docker_destinations, plan_has_docker_sources, plan_has_forward_rules,
+    recovery_directory_metadata, source_links::live_source_links, verify_forward_nat,
 };
 use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
@@ -126,6 +126,9 @@ fn check_forward_bindings(
         return Ok(Some(detail));
     }
     if let Some(detail) = check_allow_bridges(plan, docker, links)? {
+        return Ok(Some(detail));
+    }
+    if let Some(detail) = check_docker_drops(plan, docker)? {
         return Ok(Some(detail));
     }
     let operations = plan
@@ -362,7 +365,7 @@ pub(super) fn check_source_sets_in(
 
 /// The confirmed-plan check of a plan without `docker:` sources (tests).
 #[cfg(test)]
-fn check_confirmed_plan(
+pub(super) fn check_confirmed_plan(
     record: TxResult<Option<TransactionRecord>>,
     verify_owned: impl FnOnce(&TransactionPlan) -> TxResult<()>,
     check_targets: impl FnOnce(&TransactionPlan) -> TxResult<Option<String>>,
@@ -406,7 +409,7 @@ fn check_confirmed_plan_and_sets(
             Err(error) => return Report::unknown(error),
         }
     }
-    if !plan_has_forward_rules(&record.plan) {
+    if !plan_has_forward_rules(&record.plan) && !plan_has_docker_destinations(&record.plan) {
         return Report {
             status: Status::NoForwardRules,
             details: vec![],

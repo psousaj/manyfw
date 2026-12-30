@@ -728,11 +728,27 @@ Stage-2 third audit regressions (2026-12-04):
 | --- | --- |
 | A failed legacy table-name read replays as a failure | `a_failed_legacy_table_read_is_replayed_as_a_failure`, `a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check` |
 | The wildcard proof covers every transfer, recursively | `every_indirect_transfer_to_the_dnat_chain_must_be_accounted_for`, `every_iptables_transfer_to_docker_must_be_a_guarded_hook_jump`, `v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified` |
-| One nat dump, correlated by ordered predicates | `nat_correlation::*` (the six real captures correlate; equal-count replacement, reordering, changed guard, chains in one view only refused), `a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture`, `a_real_docker_iptables_host_is_captured_consistently`, `iptables_wildcard_publications_need_the_local_address_type_guard` |
+| One nat dump, correlated by ordered predicates | `nat_correlation::*` (the six real captures and the Tailscale and Docker fixture correlate, packet-mark matches included in both families; equal-count replacement, reordering, changed guard, chains in one view only, a changed mark value, mask or negation refused), `a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture`, `a_real_docker_iptables_host_is_captured_consistently`, `iptables_wildcard_publications_need_the_local_address_type_guard` |
 | An input deny default needs the whole FORWARD tail | `v2_checkpoint_grammar_requires_the_whole_deny_layout`, `v2_typed_admission_requires_the_forward_tail_of_a_deny_default` |
 | Drop-only ordering carve-out is v1's | `an_unreadable_rule_keeps_the_gates_for_a_v2_allow_default_drop_plan` |
 | Closure list bound into backend admission | `the_closure_inventory_is_revalidated_inside_backend_admission` |
 | Closures per attachment, in emitted order | `closures_use_one_attachment_at_a_time_and_the_emitted_rule_order` |
+| A publication behind another network's `DOCKER` DNAT verifies; one that may be shadowed does not | `iptables_nft_dnat_verification_reads_past_another_networks_bridge_exclusion` |
+| Published ports do not double the analysed classes of an interface-zone allow | `published_ports_do_not_double_the_classes_of_an_interface_zone_allow` |
+| Tailscale and Docker host (offline fixture): a tailnet policy, a `docker:` source and a published-service allow are planned and admitted, by Apply's and the boot restore's admission, also beside an uplink guard on `en*`/`eth*`; another `CONNMARK` form, a guard that may drop an allow, or a tunnel not observed refuses | `tailscale_tests::*` |
+| A publication of a container on two networks is the address its DNAT names (allow, drop, closure list, revalidation); a foreign, second or unreadable translation refuses with its cause; a move to the other network is drift | `tailscale_tests::a_publication_on_several_networks_is_the_address_its_dnat_names`, `tailscale_tests::an_unproven_publication_target_refuses_with_its_cause` |
+| A TCP allow from a zone with subnets on proven bridge, tun or wireguard links ignores OUTPUT translation and masquerade, at planning, Apply and the boot restore; UDP, `cidr:`, no subnet, `lo`, an unproven or enslaved link, and a PREROUTING or INPUT rule on the link still refuse | `a_tcp_zone_allow_on_fixed_links_is_not_on_the_locally_generated_path`, `tailscale_tests::a_bridge_zone_*`, `tailscale_tests::the_boot_restore_judges_a_bridge_zone_by_what_it_observes` |
+| Only Tailscale's two `CONNMARK` rules are mark writes, in both families: dump line, listed shape, chain, table, priority, position and count | `tailscale_marks_and_interface_patterns::*`, `a_proven_mark_write_is_not_reported` |
+| `-m connmark` is undecided in both families | `a_connmark_match_never_clears_an_allow` |
+| Interface wildcards: prefix, escaped literal, anything else unread; disjoint only from names that cannot match | `a_trailing_asterisk_is_a_prefix_and_an_escaped_one_is_literal`, `an_interface_prefix_is_disjoint_only_from_names_it_cannot_match` |
+| A set's unescaped `*` may be literal: certain outside the prefix, undecided inside, for `==` and `!=` | `a_set_element_that_may_be_literal_is_undecided_inside_its_prefix` |
+| Before routing, interfaces differ only for observed `tun`, `wireguard` or `bridge` links with no master | `an_ingress_interface_before_routing_is_disjoint_only_for_fixed_links`, `only_tun_wireguard_and_bridge_links_keep_their_ingress`, `a_links_master_is_reported` |
+| Host-network containers alone leave Docker's publications observed: deny default planned with a named notice; every other gap beside them refuses, at planning and Apply; `docker:` rules naming them refused (v2 drop on INPUT); the INPUT default governs their ports; no NAT refusal | `host_network_containers::*`, `the_deny_default_closures_are_revalidated_with_a_host_network_container` |
+| A `container:` chain into a host container is on the host; an untellable namespace refuses; paused, restarting and unnamed states count; the notice names sharers | `a_replica_in_a_host_containers_namespace_is_on_the_host`, `a_container_network_that_cannot_be_followed_refuses_the_rule`, `a_host_replica_that_may_run_is_on_the_host`, `the_host_network_notice_names_the_containers_sharing_it` |
+| A `docker:` drop on INPUT revalidates live Docker (early, final, dry run); a replica moved into or out of the host namespace is drift for Apply and `forward-check` | `tests_docker_drops::*`, `a_drop_planned_on_input_revalidates_docker_before_apply` |
+| An IPv6 publication of a container on several networks is the address its `ip6` DNAT names | `an_ipv6_publication_on_several_networks_is_the_address_its_dnat_names` |
+| Joining classes that differ only in ports is their exact union | `dedup_joins_the_exact_union_of_ports`, `dedup_keeps_classes_that_differ_in_anything_but_ports`, `a_later_drop_sees_the_joined_ports` |
+| A wildcard publication behind a foreign exclusion stays shadowed by what is not provably disjoint | `a_wildcard_publication_behind_a_foreign_exclusion_stays_shadowed` |
 | The producer verifies every owned object | `an_unexpected_owned_object_is_refused` |
 
 Stage-2 Opus audit regressions (2026-12-04):
@@ -1293,7 +1309,8 @@ digest name; hand-built deny, reject, and container-to-container refusals;
 host-network, stopped, unbridged, misaddressed, and partially observed
 sources refused; unidentified containers keep blocking; a v1 label; forged
 sets never converting; the conflict analysis reading the planned subnet as
-the source, and decision 23 scoped to `docker:` sources), the shared sync
+the source, and decision 23, which of the other sources only the bridge zones
+of the 2026-12-30 owner decision share), the shared sync
 decision (`crates/manyfw-core/src/backend/docker_source/tests.rs`: replicas
 admitted, other identities and stopped containers not, readdressing,
 addresses outside the planned subnets or networks refused, a removed or
@@ -1445,7 +1462,8 @@ KVM guests only, not on a real host.
 ## Issue #69: VPS-like host suite (`vps-host`)
 
 **Accepted run: [run 51796052408](#run-51796052408-3921427-passed) on
-`3921427`**, the last commit that changes code: fifteen shards, 145 scenario
+`3921427`**, repeated in full by [run 52795346907](#run-52795346907-9297714-passed)
+for v0.6.1: fifteen shards, 145 scenario
 records, all `Passed`. It repeated every scenario of
 [run 51746310523](#run-51746310523-0aa7b87-passed),
 [run 51720893851](#run-51720893851-5b307e3-passed),
@@ -1956,6 +1974,23 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
+
+### Run 52795346907 (9297714): passed
+
+Candidate `92977149f2ec0800762ed33167f852d7953732eb`, hosted-runner run
+[52795346907](https://github.com/psousaj/manyfw/actions/runs/52795346907),
+`kvm_suites=all`. Every suite passed, both evidence gates included, with 145
+`vps-host` records, all `Passed`, in disposable KVM guests only. The commit
+after it changes Markdown and raises the version to 0.6.1, with no other code
+change. Reviewed here: the job results and the status of the 145 records.
+
+It shows no regression. It does **not** show Tailscale's rules, containers on
+several networks or host-network containers on a real kernel: those have offline
+fixtures only. The run before it,
+[52788394647](https://github.com/psousaj/manyfw/actions/runs/52788394647) on
+`a250da4`, failed `lockout_simulator_redirect_port_moved` on `openrc-nat`: the
+harness read Apply's result while the refused change was still live. It now
+waits for the change to end; why one connection got through is unproven.
 
 ### Run 51796052408 (3921427): passed
 

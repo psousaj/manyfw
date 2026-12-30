@@ -2351,12 +2351,71 @@ fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
         })
 }
 
-fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
-    manyfw_core::docker::DockerDiscovery::new(
+/// Whether an operation, on any path, is bound to a `docker:` destination. A
+/// host-network container's drop is on INPUT only, and depends on live Docker
+/// as much as a FORWARD one.
+fn plan_has_docker_destinations(plan: &TransactionPlan) -> bool {
+    plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation,
+            Some(PlanOperation::EnsureRule {
+                destination: Selector::Docker(_),
+                ..
+            })
+        )
+    })
+}
+
+/// Whether the plan has a binding to Docker or a bridge that Apply
+/// revalidates.
+fn plan_needs_live_docker(plan: &TransactionPlan) -> bool {
+    plan_has_forward_rules(plan)
+        || plan_has_docker_sources(plan)
+        || plan_has_docker_destinations(plan)
+}
+
+/// What the plan's drops of `docker:` services no longer cover
+/// ([`manyfw_core::backend::docker_drop_drift`]): `Some` is drift, an error
+/// that it cannot be told.
+pub(crate) fn check_docker_drops(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> TxResult<Option<String>> {
+    if !plan_has_docker_destinations(plan) {
+        return Ok(None);
+    }
+    if !docker_observed_completely(docker, plan_has_docker_sources(plan)) {
+        return Err(backend_error("live Docker observation is incomplete"));
+    }
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    manyfw_core::backend::docker_drop_drift(&operations, docker)
+        .map_err(|reason| backend_error(&reason))
+}
+
+/// Live Docker for every revalidation: publications of containers on several
+/// networks are narrowed against the live rules as the planner narrowed them
+/// ([`super::observe::locate_publication_targets`]). Rules that cannot be
+/// read leave them as reported, which matches no reviewed target.
+pub(crate) fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
+    let docker = manyfw_core::docker::DockerDiscovery::new(
         super::docker_engine::local_docker_transport(),
         super::DiscoveryClock,
     )
-    .collect()
+    .collect();
+    if !super::observe::needs_publication_targets(&docker) {
+        return docker;
+    }
+    match capture(manyfw_linux::CaptureScope {
+        nat: true,
+        observation: false,
+    }) {
+        Ok(captured) => super::observe::locate_publication_targets(docker, &captured),
+        Err(_) => docker,
+    }
 }
 
 /// docker-sync's own Docker collection (#65 stage 5): the narrower, bounded
@@ -2381,25 +2440,37 @@ pub(crate) type LiveLinks = Result<
 >;
 
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    // A plan without a FORWARD chain or a `docker:` source (every v1 INPUT
-    // plan, and every OUTPUT plan: an OUTPUT rule to a `docker:`
-    // destination is refused) has no Docker or bridge binding to
-    // revalidate: no Docker discovery, no link dump.
-    if !plan_has_forward_rules(plan) && !plan_has_docker_sources(plan) {
+    validate_forward_targets_from(plan, discover_live_docker, manyfw_linux::link_dumps)
+}
+
+/// [`validate_live_forward_targets`] on the Docker and links `discover` and
+/// `link_dumps` read.
+fn validate_forward_targets_from(
+    plan: &TransactionPlan,
+    discover: impl FnOnce() -> manyfw_core::docker::DockerDiscoveryResult,
+    link_dumps: impl FnOnce() -> LiveLinks,
+) -> TxResult<()> {
+    // A plan without a FORWARD chain or a `docker:` selector (every OUTPUT
+    // plan: an OUTPUT rule to a `docker:` destination is refused) has no
+    // Docker or bridge binding to revalidate: no Docker discovery, no link
+    // dump.
+    if !plan_needs_live_docker(plan) {
         return Ok(());
     }
-    let docker = discover_live_docker();
-    let links = manyfw_linux::link_dumps();
+    let docker = discover();
+    let links = link_dumps();
     // The networks a `docker:` source's set is bound to (#65 stage 5).
     if let Some(detail) = check_source_set_networks(plan, &docker, &links)?.refusal() {
         return Err(backend_error(&detail));
     }
-    if !plan_has_forward_rules(plan) {
-        return Ok(());
+    if plan_has_forward_rules(plan) {
+        validate_closure_inventory(plan, &docker)?;
+        validate_forward_exemptions(plan, &docker, &links)?;
+        if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
+            return Err(backend_error(&detail));
+        }
     }
-    validate_closure_inventory(plan, &docker)?;
-    validate_forward_exemptions(plan, &docker, &links)?;
-    if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
+    if let Some(detail) = check_docker_drops(plan, &docker)? {
         return Err(backend_error(&detail));
     }
     // Every publication is verified, and searched for other translations,
@@ -3021,7 +3092,7 @@ fn run_after_forward_revalidation<T>(
     revalidate: impl FnOnce() -> TxResult<()>,
     mutate: impl FnOnce() -> TxResult<T>,
 ) -> TxResult<T> {
-    if plan_has_forward_rules(plan) || plan_has_docker_sources(plan) {
+    if plan_needs_live_docker(plan) {
         revalidate()?;
     }
     mutate()
@@ -3179,6 +3250,30 @@ fn verify_forward_nat(
         conflicting,
         identities,
         same_target,
+    })
+}
+
+/// The reasons live publications could not be verified, to append to a
+/// refusal they cause; empty when there are none.
+pub(crate) fn unverified_publications(
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> String {
+    let reasons = docker
+        .containers
+        .iter()
+        .flat_map(|container| &container.observed_endpoints)
+        .filter_map(|endpoint| match &endpoint.mechanism {
+            manyfw_core::docker::PublicationMechanism::Unknown(reason)
+                if reason.starts_with(manyfw_core::docker::UNVERIFIED_DNAT_PREFIX) =>
+            {
+                Some(reason.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    reasons.into_iter().fold(String::new(), |mut text, reason| {
+        text.push_str(&format!(" ({reason})"));
+        text
     })
 }
 
@@ -3467,7 +3562,8 @@ fn check_forward_docker_targets_with(
                             .collect::<BTreeSet<_>>();
                 if observed_targets != planned_targets || attachments_moved {
                     return Ok(Some(format!(
-                        "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply"
+                        "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply{}",
+                        unverified_publications(observed)
                     )));
                 }
                 vec![mapping(**host_address, *container_port, planned_targets)]
@@ -7113,6 +7209,11 @@ mod conflict_fixtures;
 #[cfg(test)]
 mod lockout_parity;
 #[cfg(test)]
+mod tailscale_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "nft_apply/docker_drop_tests.rs"]
+pub(crate) mod tests_docker_drops;
 #[cfg(test)]
 mod tests_v2;

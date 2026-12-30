@@ -785,8 +785,9 @@ fn conflict_analysis_reads_the_planned_subnets_as_the_source() {
 /// local-origin path (the subnet holds this host's gateway address), but a
 /// `docker:` source matches only its bridges, and locally generated traffic
 /// delivered to this host arrives on `lo`: that path cannot reach it. The
-/// refinement is scoped to `docker:` sources; the same match written as a
-/// zone keeps the earlier analysis.
+/// refinement was scoped to `docker:` sources; the owner decision of
+/// 2026-12-30 extends it to a TCP allow from a zone with subnets on links
+/// that keep their ingress.
 #[test]
 fn docker_s_masquerade_of_the_subnet_never_refuses_a_docker_source_input_allow() {
     let masquerade = ForeignChain {
@@ -842,8 +843,10 @@ fn docker_s_masquerade_of_the_subnet_never_refuses_a_docker_source_input_allow()
         &source_rule("host:local-address:192.0.2.1", 5432),
     ));
     assert_applicable(&Planner::plan(&docker_source));
-    // The same match as a zone: refused by the source translation, as
-    // before (the pre-existing named limit).
+    // The same match as a zone was refused here until the owner decision of
+    // 2026-12-30: a TCP allow from a zone with interfaces and subnets, every
+    // interface a bridge, tun or wireguard link with no master, is not on
+    // the locally generated path either.
     let mut zone = docker_source.clone();
     zone.policy = v2_policy_with(
         "allow",
@@ -852,13 +855,7 @@ fn docker_s_masquerade_of_the_subnet_never_refuses_a_docker_source_input_allow()
         ),
         &source_rule("host:local-address:192.0.2.1", 5432).replace("docker:web", "zone:dock"),
     );
-    let refused = Planner::plan(&zone);
-    assert!(
-        details(&refused).iter().any(|detail| detail
-            .contains("a source address translation may change or divert the allowed traffic")),
-        "{:?}",
-        details(&refused)
-    );
+    assert_applicable(&Planner::plan(&zone));
 }
 
 /// The planner refuses a `docker:` source whose container shares its network

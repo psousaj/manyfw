@@ -278,6 +278,11 @@ pub struct Provenance {
     pub operation: String,
 }
 
+/// The prefix of the reason an endpoint's publication mechanism stays
+/// `Unknown` with when its DNAT could not be verified in the live rules. A
+/// block reason shows it in place of the container's network mode.
+pub const UNVERIFIED_DNAT_PREFIX: &str = "dnat unverified: ";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Limitation {
     SocketUnavailable,

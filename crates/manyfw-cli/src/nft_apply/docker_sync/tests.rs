@@ -197,6 +197,7 @@ pub(crate) fn docker(
 pub(crate) fn links(index: u32) -> LiveLinks {
     Ok((
         vec![manyfw_core::host::NetworkInterface {
+            master: None,
             index,
             name: BRIDGE.into(),
             administrative_state: manyfw_core::host::InterfaceState::Up,

@@ -510,7 +510,13 @@ pub fn local_delivery() -> manyfw_core::backend::LocalSources {
         let reason = format!("the route dumps failed: {error:?}");
         [Err(reason.clone()), Err(reason)]
     });
-    local_delivery_from(netlink::local_address_dump(), routes)
+    let mut delivery = local_delivery_from(netlink::local_address_dump(), routes);
+    // Positive evidence about each listed link: a failed or partial dump
+    // lists fewer, which only keeps more undecided.
+    delivery.fixed_ingress = netlink::interfaces()
+        .map(|links| manyfw_core::backend::fixed_ingress_interfaces(&links.records))
+        .unwrap_or_default();
+    delivery
 }
 
 /// [`local_delivery`] from already-read inputs.

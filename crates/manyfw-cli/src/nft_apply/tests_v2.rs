@@ -652,6 +652,7 @@ fn docker_with_networks(
 fn links(bridges: &[&str], indexes: &[u32]) -> LiveLinks {
     use manyfw_core::host::{AddressScope, InterfaceAddress, InterfaceState, NetworkInterface};
     let link = |index: u32, name: &str, kind: Option<&str>| NetworkInterface {
+        master: None,
         index,
         name: name.into(),
         administrative_state: InterfaceState::Up,
