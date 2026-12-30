@@ -356,7 +356,7 @@ fn bears_namespace(container: &docker::ContainerObservation) -> bool {
 /// them: the sharer is then treated as sharing with each). Never a service
 /// label or a replica key, which name no container. Empty when the target
 /// names no observed container.
-fn resolve_container_target(
+pub(super) fn resolve_container_target(
     target: &str,
     containers: &[&docker::ContainerObservation],
 ) -> Vec<usize> {

@@ -1,6 +1,6 @@
 # Issue #55 conflict-analysis fixtures
 
-Two kinds of fixture live here:
+Three kinds of fixture live here:
 
 - `captured/`: **real captures** of the KVM suite's host shapes (see below),
   copied unchanged from the evidence of KVM run 47245246082 on candidate
@@ -41,6 +41,21 @@ Each shape has `-ruleset.json` (`nft --json list ruleset`), the
 `-save-versions.txt`, `-legacy-tables-v4.txt` / `-v6.txt`
 (`/proc/net/ip*_tables_names`), and `-addresses.json` (`ip -j address`).
 ManyFW's own `inet manyfw` table is in every listing; the analysis skips it.
+
+## Reduced capture (`tailscale-docker-*`)
+
+Reduced and sanitized from the listing and dumps of a real Ubuntu 26.04 host
+(iptables 1.8.11 nf_tables, nft 1.1.6) running Tailscale in iptables mode and
+Docker 29 with its iptables backend. Every rule shape is the host's; the
+rules were cut to the minimum (three Docker bridges, three publications, one
+of them of a container on two networks, the third bridge carrying only the
+per-network rules) and
+every name, address and counter was replaced: documentation addresses for the
+uplink, made-up tailnet and container addresses and bridge names, and invented
+service ports (8201 to 8203; Tailscale's own 41641 is kept). The
+`-addresses.json` file is written to match them, not captured. The tests are
+in `../../tailscale_tests.rs`, and the packet-mark ones in
+`manyfw-linux`'s `nat_correlation`.
 
 ## Synthesized fixtures
 

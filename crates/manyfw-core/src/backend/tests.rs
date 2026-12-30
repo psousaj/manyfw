@@ -3226,6 +3226,7 @@ fn with_docker_networks(mut input: PlannerInput, bridges: &[(&str, &str)]) -> Pl
             gateways: vec![gateway],
         });
         host.interfaces.records.push(crate::host::NetworkInterface {
+            master: None,
             index,
             name: (*bridge).into(),
             administrative_state: crate::host::InterfaceState::Up,
@@ -3411,6 +3412,7 @@ fn v2_forward_default_refuses_unresolvable_container_bridges() {
             .iter()
             .enumerate()
             .map(|(index, name)| crate::host::NetworkInterface {
+                master: None,
                 index: index as u32 + 1,
                 name: (*name).into(),
                 administrative_state: crate::host::InterfaceState::Up,
@@ -5428,4 +5430,296 @@ fn an_expiring_element_does_not_shield_what_follows_its_drop() {
     };
     assert_eq!(reached(false), 1);
     assert_eq!(reached(true), 2);
+}
+
+/// Host-network containers publish nothing through Docker (owner decision
+/// 2026-12-30): their limitation alone leaves Docker's publications observed.
+mod host_network_containers {
+    use super::*;
+    use crate::docker::{
+        CollectionOutcome, Completeness, DiagnosticCode, DiscoveryDiagnostic,
+        DockerDiscoveryResult, Limitation, NetworkMode,
+    };
+
+    const HOSTNET_NAME: &str = "edge\u{1b}[2J";
+
+    fn host_container() -> docker::ContainerObservation {
+        let mut container = host_network_container();
+        container.names = vec![HOSTNET_NAME.into()];
+        container
+    }
+
+    /// A deny default over a published bridged container (`docker:web`, host
+    /// port 8201 to 8080) and one container on the host's network.
+    fn fixture(rules: &str) -> PlannerInput {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.policy = v2_policy_with("deny", "", rules);
+        let mut fixture = with_docker_networks(fixture, &[("bridge", "docker0")]);
+        // The published port's rule needs the hook Docker translates at.
+        fixture.backend.observation.hooks.push(HookObservation {
+            hook: Hook::Prerouting,
+            priority: Some(-100),
+            present: CapabilityState::Supported,
+        });
+        let mut docker = fixture.observation.docker();
+        let mut web = crate::fixtures::container_with_endpoint(
+            "web",
+            8201,
+            docker::PublicationMechanism::Nat,
+        );
+        web.logical_identity.as_mut().unwrap().value = "docker:web".into();
+        web.observed_endpoints[0].container_addresses[0].address = "172.20.0.2".parse().unwrap();
+        docker.containers = vec![web, host_container()];
+        docker.outcome = CollectionOutcome::Complete;
+        docker.completeness = Completeness::Complete;
+        docker.diagnostics.clear();
+        docker.limitations = vec![Limitation::HostNetworkRequiresHostDiscovery];
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
+        fixture
+    }
+
+    fn with_docker(
+        mut input: PlannerInput,
+        change: impl FnOnce(&mut DockerDiscoveryResult),
+    ) -> PlannerInput {
+        let mut docker = input.observation.docker();
+        change(&mut docker);
+        input.observation =
+            snapshot::ObservationSnapshot::compose(docker, input.observation.host());
+        input
+    }
+
+    fn web_rule(action: &str) -> String {
+        format!(
+            "[[rules]]\nid = \"r1\"\nsource = \"zone:lan\"\ndestination = \"docker:web\"\nprotocol = \"tcp\"\nports = [8080]\naction = \"{action}\"\npriority = 10\n"
+        )
+    }
+
+    fn details(plan: &DiagnosticPlan) -> String {
+        format!("{:?}", blocked_reasons(plan))
+    }
+
+    #[test]
+    fn a_host_network_gap_alone_plans_the_deny_default_with_a_notice() {
+        let plan = Planner::plan(&fixture(&web_rule("allow")));
+        assert_eq!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{:?}",
+            plan.unknowns
+        );
+        assert!(!rule_operations(&plan, "r1").is_empty());
+        let notices = plan
+            .input_warnings
+            .iter()
+            .filter(|warning| warning.contains("on the host's network"))
+            .collect::<Vec<_>>();
+        let [notice] = notices.as_slice() else {
+            panic!("{:?}", plan.input_warnings);
+        };
+        assert!(notice.contains("(edge\\u{1b}[2J)"), "{notice}");
+        assert!(!notice.contains('\u{1b}') && notice.contains("host:self INPUT rules"));
+        // A stopped one listens on nothing, and is not named.
+        let stopped = with_docker(fixture(&web_rule("allow")), |docker| {
+            docker.containers[1].lifecycle = docker::LifecycleState::Exited;
+            docker.containers[1].operational_status = docker::OperationalStatus::Stopped;
+        });
+        assert!(
+            !Planner::plan(&stopped)
+                .input_warnings
+                .iter()
+                .any(|warning| warning.contains("on the host's network"))
+        );
+    }
+
+    type Change = fn(&mut DockerDiscoveryResult);
+
+    fn diagnose(docker: &mut DockerDiscoveryResult, code: DiagnosticCode, limitation: Limitation) {
+        docker.diagnostics.push(DiscoveryDiagnostic {
+            code,
+            message: "gap".into(),
+            instance_id: None,
+        });
+        docker.limitations.push(limitation);
+        docker.outcome = CollectionOutcome::Partial;
+        docker.completeness = Completeness::Partial;
+    }
+
+    fn other_mode(docker: &mut DockerDiscoveryResult, mode: NetworkMode) {
+        let mut other = host_network_container();
+        other.logical_identity.as_mut().unwrap().value = "docker:other".into();
+        other.instance.id = "other-1".into();
+        other.network_mode = mode;
+        docker.containers.push(other);
+    }
+
+    #[test]
+    fn a_host_network_gap_never_hides_another_one() {
+        let gaps: [(&str, Change); 11] = [
+            ("failed inspection", |docker| {
+                diagnose(
+                    docker,
+                    DiagnosticCode::InspectionFailed,
+                    Limitation::InspectionFailed,
+                )
+            }),
+            ("malformed container", |docker| {
+                diagnose(
+                    docker,
+                    DiagnosticCode::MalformedContainer,
+                    Limitation::MalformedContainer,
+                )
+            }),
+            ("another limitation", |docker| {
+                docker.limitations.push(Limitation::CollectionInterrupted)
+            }),
+            ("networks not listed", |docker| {
+                docker.networks.as_mut().unwrap().outcome = CollectionOutcome::PermissionDenied
+            }),
+            ("unknown mode", |docker| {
+                other_mode(docker, NetworkMode::Unknown(String::new()))
+            }),
+            ("mode the engine did not report", |docker| {
+                other_mode(docker, NetworkMode::Custom("unknown".into()))
+            }),
+            ("unresolved container: network", |docker| {
+                other_mode(docker, NetworkMode::Container("gone".into()))
+            }),
+            ("host container with a publication", |docker| {
+                let endpoints = docker.containers[0].observed_endpoints.clone();
+                docker.containers[1].observed_endpoints = endpoints;
+            }),
+            ("host container with an address", |docker| {
+                let addresses = docker.containers[0].observed_endpoints[0]
+                    .container_addresses
+                    .clone();
+                docker.containers[1].addresses = addresses;
+            }),
+            ("limitation no host container explains", |docker| {
+                docker.containers.truncate(1)
+            }),
+            ("network listing absent", |docker| {
+                docker.limitations.push(Limitation::NetworksNotObserved)
+            }),
+        ];
+        let complete = fixture(&web_rule("allow")).observation.docker();
+        assert!(docker_complete_except_identities(&complete));
+        for (name, change) in gaps {
+            let gapped = with_docker(fixture(&web_rule("allow")), change);
+            assert!(
+                !docker_complete_except_identities(&gapped.observation.docker()),
+                "{name}"
+            );
+            assert_ne!(
+                Planner::plan(&gapped).applicability,
+                PlanApplicability::Applicable,
+                "{name}"
+            );
+        }
+        // Modes that are read, a resolved `container:` network included.
+        let resolved = with_docker(fixture(&web_rule("allow")), |docker| {
+            other_mode(docker, NetworkMode::Container("hostnet-1".into()));
+        });
+        assert!(docker_complete_except_identities(
+            &resolved.observation.docker()
+        ));
+    }
+
+    #[test]
+    fn a_docker_rule_naming_a_host_network_container_is_refused() {
+        let rule = |action: &str| v2_rule("zone:lan", "docker:hostnet", action);
+        let plan = Planner::plan(&fixture(&rule("allow")));
+        assert!(rule_operations(&plan, "r1").is_empty());
+        assert!(details(&plan).contains("host:self"), "{}", details(&plan));
+        // Schema v1 plans no INPUT drop for it, so it refuses either action.
+        for action in [Action::Allow, Action::Deny] {
+            let mut fixture = fixture(&rule("allow"));
+            fixture.policy.version = 1;
+            fixture.policy.rules[0].action = action;
+            let plan = Planner::plan(&fixture);
+            assert!(rule_operations(&plan, "r1").is_empty(), "{action:?}");
+            assert!(
+                details(&plan).contains("host network namespace")
+                    && details(&plan).contains("host:self"),
+                "{}",
+                details(&plan)
+            );
+        }
+        // The v2 drop stays planned on INPUT, and now applies.
+        let plan = Planner::plan(&fixture(&rule("deny")));
+        assert_eq!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{:?}",
+            plan.unknowns
+        );
+        assert!(
+            rule_operations(&plan, "r1")
+                .iter()
+                .all(|operation| matches!(
+                    operation,
+                    PlanOperation::EnsureRule {
+                        path: PacketPath::Input,
+                        ..
+                    }
+                ))
+        );
+    }
+
+    /// Its ports are this host's: the INPUT default closes them unless a
+    /// `host:self` allow covers them.
+    #[test]
+    fn the_input_default_governs_a_host_network_containers_ports() {
+        let allowed = |plan: &DiagnosticPlan| {
+            plan.operations
+                .iter()
+                .filter(|operation| {
+                    matches!(
+                        operation,
+                        PlanOperation::EnsureRule {
+                            path: PacketPath::Input,
+                            action: Action::Allow,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let closed = Planner::plan(&fixture(&web_rule("allow")));
+        assert!(closed.operations.iter().any(|operation| matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                action: Action::Deny,
+                path: PacketPath::Input,
+                ..
+            }
+        )));
+        assert_eq!(allowed(&closed), 0);
+        let open = Planner::plan(&fixture(&v2_rule("zone:lan", "host:self", "allow")));
+        assert!(allowed(&open) > 0);
+    }
+
+    /// A translation collides with what Docker publishes or addresses: a
+    /// host-network container has neither.
+    #[test]
+    fn a_translation_is_not_refused_for_a_host_network_container() {
+        let docker = fixture(&web_rule("allow")).observation.docker();
+        let translation: PlanOperation = serde_json::from_value(serde_json::json!({
+            "EnsureTranslation": {
+                "nat_id": "n1", "chain": "Dstnat", "action": "Redirect", "family": "ipv4",
+                "source": "Any", "destination": {"Host": "self"}, "protocol": "Tcp",
+                "ports": {"Specific": [{"start": 8300, "end": 8300}]}, "to_address": null,
+                "to_port": {"start": 8301, "end": 8301}, "priority": 1, "managed_resource": null
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            translation_docker_refusal(&translation, &docker, None),
+            None
+        );
+        let mut gapped = docker;
+        gapped.limitations.push(Limitation::CollectionInterrupted);
+        assert!(translation_docker_refusal(&translation, &gapped, None).is_some());
+    }
 }

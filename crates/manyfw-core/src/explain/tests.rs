@@ -174,6 +174,7 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
     let mut addresses = Vec::new();
     if name.starts_with("host-network") {
         interfaces.push(NetworkInterface {
+            master: None,
             index: 2,
             name: "eth0".into(),
             administrative_state: InterfaceState::Up,

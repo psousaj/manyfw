@@ -23,9 +23,15 @@
 //!   the port match's dependency);
 //! - an extension the listing cannot translate (`addrtype`) lists as an
 //!   opaque `xt` match or target by name; where nft translates it natively
-//!   (`fib daddr type local`, `dnat`, `masquerade`, `ct state`) either form
-//!   is accepted;
+//!   (`fib daddr type local`, `dnat`, `masquerade`, `ct state`, `meta mark`)
+//!   either form is accepted;
 //! - `iface+` in the dump is `iface*` in the listing; counters differ.
+//!
+//! `-m mark [!] --mark V[/M]` lists natively as `meta mark & M == V` (`!=`
+//! when negated), and without the `&` when the mask is every bit (no `/M`,
+//! or `0xffffffff`): value, mask and negation must be equal. Seen in
+//! Tailscale's `ts-postrouting` (iptables 1.8.11, nft 1.1.6). `connmark`
+//! has no native form here and stays opaque.
 
 use std::collections::BTreeMap;
 
@@ -443,6 +449,23 @@ fn extension_predicates(
                     .collect(),
             ]
         }
+        "mark" => {
+            let native = match options {
+                [(negated, option, values)] if option == "--mark" => match values.as_slice() {
+                    [value] => {
+                        mark_match(value).map(|(value, mask)| mark_feature(*negated, value, mask))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            vec![
+                native
+                    .into_iter()
+                    .chain(std::iter::once("xtmatch:mark".to_owned()))
+                    .collect(),
+            ]
+        }
         "comment" => match options {
             [(false, option, values)] if option == "--comment" => {
                 vec![vec![
@@ -468,6 +491,58 @@ fn extension_predicates(
         }
         _ => vec![vec![format!("xtmatch:{module}")]],
     })
+}
+
+/// The value and mask of a `--mark V[/M]` argument; no `/M` is every bit.
+fn mark_match(argument: &str) -> Option<(u32, u32)> {
+    let number = |text: &str| match text.strip_prefix("0x") {
+        Some(digits) if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            u32::from_str_radix(digits, 16).ok()
+        }
+        // A leading zero would be octal to iptables, which prints hex.
+        None if text == "0"
+            || (!text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit())) =>
+        {
+            text.parse().ok()
+        }
+        _ => None,
+    };
+    match argument.split_once('/') {
+        Some((value, mask)) => Some((number(value)?, number(mask)?)),
+        None => Some((number(argument)?, u32::MAX)),
+    }
+}
+
+/// The canonical form of a packet-mark match, from either view.
+fn mark_feature(negated: bool, value: u32, mask: u32) -> String {
+    let op = if negated { "!=" } else { "==" };
+    format!("mark:{op}:{value}/{mask}")
+}
+
+/// A listed `meta mark` match, bare or masked. Only `==` and `!=` of plain
+/// numbers are read.
+fn nft_mark_feature(op: &str, left: &Value, right: &Value) -> Option<String> {
+    let negated = match op {
+        "==" => false,
+        "!=" => true,
+        _ => return None,
+    };
+    let number = |value: &Value| value.as_u64().and_then(|value| u32::try_from(value).ok());
+    let is_mark = |key: &Value| *key == serde_json::json!({"meta": {"key": "mark"}});
+    let mask = match left.get("&") {
+        Some(operands) => {
+            let [key, mask] = operands.as_array()?.as_slice() else {
+                return None;
+            };
+            if !is_mark(key) {
+                return None;
+            }
+            number(mask)?
+        }
+        None if is_mark(left) => u32::MAX,
+        None => return None,
+    };
+    Some(mark_feature(negated, number(right)?, mask))
 }
 
 fn target_predicate(
@@ -598,6 +673,13 @@ fn nft_match_feature(matcher: &Value) -> Option<String> {
     };
     let left = matcher.get("left")?;
     let right = matcher.get("right")?;
+    if let Some(mark) = matcher
+        .get("op")
+        .and_then(Value::as_str)
+        .and_then(|listed| nft_mark_feature(listed, left, right))
+    {
+        return Some(mark);
+    }
     if let Some(payload) = left.get("payload") {
         let protocol = payload.get("protocol").and_then(Value::as_str)?;
         let field = payload.get("field").and_then(Value::as_str)?;
@@ -939,6 +1021,107 @@ mod tests {
         assert!(correlate_nat("", &listing, "ip").is_err());
         // No nat table in either view.
         correlate_nat("", &serde_json::json!({"nftables":[]}), "ip").unwrap();
+    }
+
+    /// Reduced from a real Tailscale and Docker host (see the fixtures'
+    /// README): `ts-postrouting` masquerades by packet mark, which the
+    /// listing prints natively. Listing, IPv4 dump, IPv6 dump.
+    const TAILSCALE: (&str, &str, &str) = (
+        include_str!(
+            "../../../manyfw-cli/src/nft_apply/fixtures/conflicts/tailscale-docker-ruleset.json"
+        ),
+        include_str!(
+            "../../../manyfw-cli/src/nft_apply/fixtures/conflicts/tailscale-docker-iptables-save-v4.txt"
+        ),
+        include_str!(
+            "../../../manyfw-cli/src/nft_apply/fixtures/conflicts/tailscale-docker-ip6tables-save-v6.txt"
+        ),
+    );
+
+    const MARK_RULE: &str = "-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE";
+
+    #[test]
+    fn a_native_mark_match_correlates_in_both_families() {
+        let (ruleset, v4, v6) = TAILSCALE;
+        let listing: Value = serde_json::from_str(ruleset).unwrap();
+        for (dump, family) in [(v4, "ip"), (v6, "ip6")] {
+            let nat = nat_section(dump);
+            assert!(nat.contains(MARK_RULE), "{family}");
+            correlate_nat(&nat, &listing, family)
+                .unwrap_or_else(|error| panic!("{family}: {error}"));
+            // The same numbers, written in decimal.
+            let decimal = nat.replace("0x40000/0xff0000", "262144/16711680");
+            correlate_nat(&decimal, &listing, family).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_different_mark_match_does_not_correlate() {
+        let (ruleset, v4, v6) = TAILSCALE;
+        let listing: Value = serde_json::from_str(ruleset).unwrap();
+        for (dump, family) in [(v4, "ip"), (v6, "ip6")] {
+            let nat = nat_section(dump);
+            for (what, changed) in [
+                ("value", "-m mark --mark 0x80000/0xff0000"),
+                ("mask", "-m mark --mark 0x40000/0xffff0000"),
+                ("no mask", "-m mark --mark 0x40000"),
+                ("negation", "-m mark ! --mark 0x40000/0xff0000"),
+                ("octal", "-m mark --mark 01000000/0xff0000"),
+                ("another option", "-m mark --set-mark 0x40000/0xff0000"),
+            ] {
+                let changed = nat.replace("-m mark --mark 0x40000/0xff0000", changed);
+                let error = correlate_nat(&changed, &listing, family).unwrap_err();
+                assert!(
+                    error.contains("ts-postrouting rule 1"),
+                    "{family} {what}: {error}"
+                );
+            }
+            // The mark match in one view only.
+            let unmarked = nat.replace("-m mark --mark 0x40000/0xff0000 ", "");
+            assert!(
+                correlate_nat(&unmarked, &listing, family).is_err(),
+                "{family}"
+            );
+            let mut bare = listing.clone();
+            for entry in bare["nftables"].as_array_mut().unwrap() {
+                if entry["rule"]["chain"] == "ts-postrouting" {
+                    entry["rule"]["expr"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|expression| expression.get("match").is_none());
+                }
+            }
+            assert!(correlate_nat(&nat, &bare, family).is_err(), "{family}");
+        }
+    }
+
+    /// Without `/M`, or with every bit in it, the listing holds no `&`.
+    #[test]
+    fn a_full_mask_is_the_bare_mark() {
+        let bare = |op: &str| {
+            nft_mark_feature(
+                op,
+                &serde_json::json!({"meta": {"key": "mark"}}),
+                &serde_json::json!(5),
+            )
+        };
+        for argument in ["5", "0x5", "0x5/0xffffffff", "5/4294967295"] {
+            let (value, mask) = mark_match(argument).unwrap();
+            assert_eq!(
+                bare("=="),
+                Some(mark_feature(false, value, mask)),
+                "{argument}"
+            );
+            assert_eq!(
+                bare("!="),
+                Some(mark_feature(true, value, mask)),
+                "{argument}"
+            );
+        }
+        assert_eq!(bare("<"), None);
+        for unreadable in ["", "0x", "+5", "-5", "05", "5/", "5/0x", "0x100000000"] {
+            assert_eq!(mark_match(unreadable), None, "{unreadable}");
+        }
     }
 
     #[test]

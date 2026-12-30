@@ -267,6 +267,7 @@ fn records_are_sorted_and_wildcard_family_is_retained() {
         Fake {
             value: data(vec![
                 NetworkInterface {
+                    master: None,
                     index: 2,
                     name: "eth0".into(),
                     administrative_state: InterfaceState::Up,
@@ -274,6 +275,7 @@ fn records_are_sorted_and_wildcard_family_is_retained() {
                     kind: None,
                 },
                 NetworkInterface {
+                    master: None,
                     index: 1,
                     name: "lo".into(),
                     administrative_state: InterfaceState::Up,
@@ -361,6 +363,7 @@ fn cross_source_reference_is_partial_not_silently_dropped() {
     let sources = (
         Fake {
             value: data(vec![NetworkInterface {
+                master: None,
                 index: 1,
                 name: "lo".into(),
                 administrative_state: InterfaceState::Up,
@@ -407,6 +410,7 @@ fn reconciliation_covers_listeners_routes_and_tailscale_partial_state() {
     let sources = (
         Fake {
             value: data(vec![NetworkInterface {
+                master: None,
                 index: 1,
                 name: "lo".into(),
                 administrative_state: InterfaceState::Up,

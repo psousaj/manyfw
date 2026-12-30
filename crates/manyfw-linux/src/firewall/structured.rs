@@ -35,7 +35,11 @@ pub struct IptablesNftDumps {
 /// invalid (outside the analysed connection states). `rt` likewise sets it
 /// only for a malformed or truncated IPv6 extension header, and `hl` never
 /// (ADR-0007, owner decision 2026-12-24: UFW's default IPv6 rules use both).
-/// Each is undecided, never "does not match".
+/// `connmark` only reads the connection mark and never sets hotdrop (ADR-0007,
+/// 2026-12-30). `limit`, `mark`, `connmark`, `rt`, and `hl` are undecided,
+/// never "does not match". Reading one more extension lets more rulesets be
+/// fully read, which the planner, Apply, `status`, and the boot restore all
+/// act on (foreign INPUT coexistence, condition 3).
 const READ_ONLY_XT_MATCHES: &[&str] = &[
     "tcp",
     "udp",
@@ -48,6 +52,7 @@ const READ_ONLY_XT_MATCHES: &[&str] = &[
     "comment",
     "limit",
     "mark",
+    "connmark",
     "rt",
     "hl",
 ];
@@ -851,6 +856,51 @@ fn address_type(name: &str) -> Option<AddressType> {
     })
 }
 
+/// An `iifname` or `oifname` match against a name or an anonymous set of
+/// names. nft reads one trailing `*` as a prefix wildcard and lists a literal
+/// trailing asterisk as `\*`; any other asterisk is not read.
+fn nft_interface_match(
+    right: &serde_json::Value,
+    output: bool,
+    negated: bool,
+) -> Option<Condition> {
+    let mut names = Vec::new();
+    let mut prefixes = Vec::new();
+    for name in json_strings(right)? {
+        let (body, wildcard) = if let Some(body) = name.strip_suffix("\\*") {
+            // The asterisk is part of the name.
+            (body, false)
+        } else if let Some(body) = name.strip_suffix('*') {
+            (body, true)
+        } else {
+            (name.as_str(), false)
+        };
+        if name.is_empty() || name.starts_with('@') || body.contains('*') {
+            return None;
+        }
+        if wildcard {
+            if body.is_empty() || body.ends_with('\\') {
+                return None;
+            }
+            prefixes.push(body.to_owned());
+        } else if name.ends_with("\\*") {
+            names.push(format!("{body}*"));
+        } else {
+            names.push(name);
+        }
+    }
+    Some(match (prefixes.is_empty(), output) {
+        (false, _) => Condition::InterfacePattern {
+            output,
+            negated,
+            names,
+            prefixes,
+        },
+        (true, false) => Condition::InputInterface { negated, names },
+        (true, true) => Condition::OutputInterface { negated, names },
+    })
+}
+
 /// The key condition a match expression's left side and value describe.
 fn nft_key_condition(
     left: &serde_json::Value,
@@ -880,25 +930,8 @@ fn nft_key_condition(
                 negated,
                 protocols: json_strings(right)?,
             }]),
-            "iifname" => {
-                let names = json_strings(right)?;
-                if names
-                    .iter()
-                    .any(|name| name.is_empty() || name.contains('*') || name.starts_with('@'))
-                {
-                    return None;
-                }
-                Some(vec![Condition::InputInterface { negated, names }])
-            }
-            "oifname" => {
-                let names = json_strings(right)?;
-                if names
-                    .iter()
-                    .any(|name| name.is_empty() || name.contains('*') || name.starts_with('@'))
-                {
-                    return None;
-                }
-                Some(vec![Condition::OutputInterface { negated, names }])
+            "iifname" | "oifname" => {
+                nft_interface_match(right, key == "oifname", negated).map(|match_| vec![match_])
             }
             _ => None,
         };
@@ -1110,6 +1143,10 @@ fn nft_verdict_map(
             continue;
         }
         let conditions = nft_key_condition(key, &pair[0], false)?;
+        // A wildcard map key stays unread, as before patterns were modelled.
+        if matches!(conditions.as_slice(), [Condition::InterfacePattern { .. }]) {
+            return None;
+        }
         let (implied, entry_key) = match conditions.as_slice() {
             [condition] => (None, condition.clone()),
             [implied @ Condition::Protocol { .. }, condition] => {
@@ -1409,7 +1446,7 @@ fn save_rule_items(
                     return Some((chain?, items));
                 }
                 // Undecided as a whole, options or not.
-                if matches!(extension, "limit" | "mark" | "rt" | "hl") {
+                if matches!(extension, "limit" | "mark" | "connmark" | "rt" | "hl") {
                     module_items.push(opaque(format!("xt match {extension}")));
                 }
                 module = Some(extension.to_owned());
@@ -1427,7 +1464,7 @@ fn save_rule_items(
         }
         if let Some(extension) = module.as_deref() {
             let item = match (extension, name) {
-                ("comment", "--comment") | ("limit" | "mark" | "rt" | "hl", _) => None,
+                ("comment", "--comment") | ("limit" | "mark" | "connmark" | "rt" | "hl", _) => None,
                 ("tcp" | "udp", "--dport" | "--destination-port")
                 | ("multiport", "--dports" | "--destination-ports") => {
                     Some(RuleItem::Match(Condition::DestinationPort {
@@ -1854,14 +1891,19 @@ fn correlate_iptables_nft(
         }
         for (name, index) in nft_indexes {
             let saved_chain = saved_by_name[&name];
+            let saved_lines = saved.rules.get(&name).map_or(&[][..], Vec::as_slice);
             let raw = raw_rules.get(&index).map_or(&[][..], Vec::as_slice);
-            for ((rule, saved_rule), expressions) in chains[index]
+            let chain = &mut chains[index];
+            for (((rule, saved_rule), expressions), options) in chain
                 .rules
                 .iter_mut()
                 .zip(&saved_chain.rules)
                 .zip(raw)
+                .zip(saved_lines)
             {
-                if expressions
+                if is_tailscale_mark_rule(&table, chain.base.as_ref(), expressions, options) {
+                    rule.items = vec![RuleItem::Statement(Statement::Mark)];
+                } else if expressions
                     .iter()
                     .any(|expression| expression.get("xt").is_some())
                 {
@@ -1885,6 +1927,65 @@ fn correlate_iptables_nft(
             }
         }
     }
+}
+
+/// Tailscale's two `CONNMARK` rules in iptables mode, the only `CONNMARK`
+/// forms admitted (owner decision of 2026-12-30, ADR-0007): the hook, the
+/// `iptables-save` line, and the `meta mark` value the listing shows natively.
+/// Both write only a mark: `--restore-mark` copies the connection mark's
+/// Tailscale byte to the packet mark of established and related traffic, and
+/// `--save-mark` copies a new connection's packet mark to its connection mark.
+const TAILSCALE_MARK_RULES: [(Hook, &str, bool); 2] = [
+    (
+        Hook::Prerouting,
+        "-A PREROUTING -m conntrack --ctstate RELATED,ESTABLISHED \
+         -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark \
+         --nfmask 0xff0000 --ctmask 0xff0000",
+        false,
+    ),
+    (
+        Hook::Output,
+        "-A OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 \
+         -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000",
+        true,
+    ),
+];
+
+/// Whether this listed rule, and the dump line correlated to its position,
+/// are exactly one of [`TAILSCALE_MARK_RULES`] on its mangle base chain. The
+/// listing hides the extensions' arguments, so both views must match: the
+/// line option for option, the listing expression for expression.
+fn is_tailscale_mark_rule(
+    table: &str,
+    base: Option<&BaseChainHook>,
+    expressions: &[serde_json::Value],
+    options: &[XtOption],
+) -> bool {
+    let Some(base) = base.filter(|base| table == "mangle" && base.priority == Some(-150)) else {
+        return false;
+    };
+    let xt = |kind: &str, name: &str| serde_json::json!({"xt": {"type": kind, "name": name}});
+    let listed = expressions
+        .iter()
+        .filter(|expression| expression.get("counter").is_none())
+        .collect::<Vec<_>>();
+    TAILSCALE_MARK_RULES
+        .iter()
+        .any(|(hook, line, mark_native)| {
+            let matcher = if *mark_native {
+                serde_json::json!({"match": {
+                    "op": "!=",
+                    "left": {"&": [{"meta": {"key": "mark"}}, 0x00ff_0000]},
+                    "right": 0,
+                }})
+            } else {
+                xt("match", "connmark")
+            };
+            let expected = [xt("match", "conntrack"), matcher, xt("target", "CONNMARK")];
+            base.hook == *hook
+                && parse_xt_options(line).as_deref() == Some(options)
+                && listed.iter().copied().eq(expected.iter())
+        })
 }
 
 struct SavedTable {

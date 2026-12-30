@@ -603,6 +603,7 @@ priority = 200
     host.interfaces
         .records
         .push(manyfw_core::host::NetworkInterface {
+            master: None,
             index: 3,
             name: "docker0".into(),
             administrative_state: manyfw_core::host::InterfaceState::Up,
@@ -1007,6 +1008,7 @@ priority = 10
     host.interfaces
         .records
         .push(manyfw_core::host::NetworkInterface {
+            master: None,
             index: 100,
             name: "docker0".into(),
             administrative_state: manyfw_core::host::InterfaceState::Up,

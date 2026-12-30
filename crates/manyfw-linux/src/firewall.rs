@@ -1566,6 +1566,11 @@ fn iptables_save_docker_dnat(
         let mut target = None;
         let mut jump = None;
         let mut predicates_supported = true;
+        // An exclusion this publication does not admit (`! -i` another
+        // network's bridge): the rule is not this publication's, but the
+        // exclusion only narrows it, so the rest is still read and a
+        // disjoint port or address still proves it cannot shadow.
+        let mut foreign_exclusion = false;
         let mut index = 2;
         while index < tokens.len() {
             if tokens[index] == "!" {
@@ -1575,10 +1580,8 @@ fn iptables_save_docker_dnat(
                             predicates_supported = false;
                             break;
                         };
-                        if !ingress_exclusion_admitted(interface, ingress_interfaces, mapping) {
-                            predicates_supported = false;
-                            break;
-                        }
+                        foreign_exclusion |=
+                            !ingress_exclusion_admitted(interface, ingress_interfaces, mapping);
                     }
                     Some("-s" | "--source") => {
                         let Some(excluded_source) = tokens
@@ -1645,6 +1648,7 @@ fn iptables_save_docker_dnat(
                 mapping.targets.contains(&address) && port == mapping.container_port
             });
         let matches_mapping = predicates_supported
+            && !foreign_exclusion
             && destination_matches
             && protocol == Some(expected_protocol)
             && host_port == Some(mapping.host_port)
@@ -1654,7 +1658,7 @@ fn iptables_save_docker_dnat(
             return (!shadowed).then(|| line.to_owned());
         }
         if !predicates_supported
-            || (jump.is_some()
+            || ((jump.is_some() || foreign_exclusion)
                 && !iptables_rule_provably_disjoint(
                     destination,
                     protocol,

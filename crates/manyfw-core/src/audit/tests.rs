@@ -167,6 +167,7 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
             .any(|item: &NetworkInterface| item.name == *interface)
         {
             interfaces.push(NetworkInterface {
+                master: None,
                 index,
                 name: (*interface).into(),
                 administrative_state: InterfaceState::Up,

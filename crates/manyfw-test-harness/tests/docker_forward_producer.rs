@@ -244,6 +244,7 @@ fn snapshot(mode: &Mode) -> manyfw_core::snapshot::ObservationSnapshot {
         let index = link["ifindex"].as_u64().unwrap() as u32;
         let name = link["ifname"].as_str().unwrap().to_owned();
         host.interfaces.records.push(NetworkInterface {
+            master: None,
             index,
             name: name.clone(),
             administrative_state: InterfaceState::Up,

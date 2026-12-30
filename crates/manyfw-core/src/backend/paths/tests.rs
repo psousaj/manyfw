@@ -1175,6 +1175,13 @@ fn iif(name: &str) -> RuleItem {
     })
 }
 
+fn iif_except(name: &str) -> RuleItem {
+    m(Condition::InputInterface {
+        negated: true,
+        names: vec![name.into()],
+    })
+}
+
 fn redirect(port: u16) -> RuleItem {
     s(Statement::Translate {
         kind: TranslationKind::Redirect,
@@ -2242,6 +2249,423 @@ fn equal_shadows_of_both_families_stay_shadows() {
             None,
             "{network}: {:?}",
             analysis.blocking
+        );
+    }
+}
+
+/// An allow from an interface zone past one Docker-shaped DNAT per published
+/// port (`! -i <bridge> --dport <port>`). At PREROUTING the interface match
+/// proves nothing about a difference, so the whole class stays on the other
+/// side and only the matching side is split by port. Those classes differ in
+/// their ports alone and are joined, or they would double at every port.
+#[test]
+fn published_ports_do_not_double_the_classes_of_an_interface_zone_allow() {
+    let mut operation = tcp(22);
+    if let PlanOperation::EnsureRule {
+        source_interfaces, ..
+    } = &mut operation
+    {
+        *source_interfaces = vec![crate::InterfaceSelector::Exact("tailscale0".into())];
+    }
+    let publications = (0..10_u16)
+        .map(|index| {
+            let mut items = vec![iif_except(&format!("br-{index}"))];
+            items.extend(dport(8100 + index));
+            items.push(dnat_to("172.18.0.2"));
+            rule(u64::from(index) + 1, items)
+        })
+        .collect();
+    SET_WORK.with(|work| work.set(0));
+    let found = findings(
+        operation,
+        vec![
+            base(
+                "pre",
+                Hook::Prerouting,
+                -100,
+                vec![rule(100, vec![jump("docker")])],
+            ),
+            regular("docker", publications),
+        ],
+    );
+    let work = SET_WORK.with(std::cell::Cell::get);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(work < 20_000, "{work}");
+}
+
+/// An allow of TCP 22 to this host arriving on `interfaces`.
+fn arriving_on(interfaces: &[&str]) -> PlanOperation {
+    let mut operation = tcp(22);
+    if let PlanOperation::EnsureRule {
+        source_interfaces, ..
+    } = &mut operation
+    {
+        *source_interfaces = interfaces
+            .iter()
+            .map(|name| crate::InterfaceSelector::Exact((*name).into()))
+            .collect();
+    }
+    operation
+}
+
+fn pattern(negated: bool, names: &[&str], prefixes: &[&str]) -> RuleItem {
+    m(Condition::InterfacePattern {
+        output: false,
+        negated,
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
+    })
+}
+
+/// `chains` on a host where `fixed` are the links nothing moves traffic onto.
+fn findings_with_fixed(
+    operation: PlanOperation,
+    chains: Vec<ForeignChain>,
+    fixed: &[&str],
+) -> Vec<ConflictDiagnostic> {
+    let mut ruleset = ruleset(chains);
+    ruleset.local_delivery = Some(LocalSources {
+        fixed_ingress: fixed.iter().map(|name| (*name).to_owned()).collect(),
+        ..LocalSources::from(vec!["192.0.2.10/32".parse().unwrap()])
+    });
+    analyze_allows(&[operation], &ruleset)
+}
+
+#[test]
+fn an_interface_prefix_is_disjoint_only_from_names_it_cannot_match() {
+    let drop_on = |item: RuleItem| {
+        vec![base(
+            "INPUT",
+            Hook::Input,
+            0,
+            vec![rule(1, vec![item, s(Statement::Drop)])],
+        )]
+    };
+    let uplinks = || pattern(false, &[], &["en", "eth"]);
+    for (interfaces, item, expected) in [
+        (&["tailscale0"][..], uplinks(), None),
+        (&["ens3"], uplinks(), Some("foreign_drop_conflict")),
+        (&["eth0"], uplinks(), Some("foreign_drop_conflict")),
+        // One of the allow's interfaces matches.
+        (
+            &["tailscale0", "ens3"],
+            uplinks(),
+            Some("foreign_drop_conflict"),
+        ),
+        // Negated: everything but the uplinks.
+        (
+            &["tailscale0"],
+            pattern(true, &[], &["en"]),
+            Some("foreign_drop_conflict"),
+        ),
+        (&["ens3"], pattern(true, &[], &["en"]), None),
+        // An exact name beside the prefix.
+        (
+            &["tailscale0"],
+            pattern(false, &["tailscale0"], &["en"]),
+            Some("foreign_drop_conflict"),
+        ),
+        // An allow from any interface is never disjoint.
+        (&[], uplinks(), Some("foreign_drop_possible_conflict")),
+    ] {
+        let found = findings(arriving_on(interfaces), drop_on(item.clone()));
+        assert_eq!(
+            codes(&found),
+            expected.into_iter().collect::<BTreeSet<_>>(),
+            "{interfaces:?} {item:?}"
+        );
+    }
+}
+
+/// Before routing the ingress interface is compared only for links nothing
+/// can move traffic onto; a VRF master or an unobserved link stays possible.
+#[test]
+fn an_ingress_interface_before_routing_is_disjoint_only_for_fixed_links() {
+    for item in [pattern(false, &[], &["en", "eth"]), iif("ens3")] {
+        let chains = || {
+            vec![
+                base(
+                    "pre",
+                    Hook::Prerouting,
+                    -150,
+                    vec![rule(1, vec![item.clone(), jump("wan")])],
+                ),
+                regular("wan", vec![rule(2, vec![s(Statement::Drop)])]),
+            ]
+        };
+        let found = |interfaces: &[&str], fixed: &[&str]| {
+            findings_with_fixed(arriving_on(interfaces), chains(), fixed)
+        };
+        assert!(found(&["tailscale0"], &["tailscale0"]).is_empty());
+        for (interfaces, fixed) in [
+            (&["tailscale0"][..], &[][..]),
+            (&["blue"], &["tailscale0"]),
+            (&["tailscale0", "blue"], &["tailscale0"]),
+            // It matches: fixed or not, the drop is reached.
+            (&["ens3"], &["ens3"]),
+        ] {
+            assert!(
+                !found(interfaces, fixed).is_empty(),
+                "{interfaces:?} {item:?}"
+            );
+        }
+        // Without any delivery observation nothing is proven.
+        assert!(!findings(arriving_on(&["tailscale0"]), chains()).is_empty());
+    }
+}
+
+#[test]
+fn only_tun_wireguard_and_bridge_links_keep_their_ingress() {
+    let link = |index, name: &str, kind: Option<&str>| crate::host::NetworkInterface {
+        master: None,
+        index,
+        name: name.into(),
+        administrative_state: crate::host::InterfaceState::Up,
+        operational_state: crate::host::InterfaceState::Up,
+        kind: kind.map(str::to_owned),
+    };
+    let fixed = fixed_ingress_interfaces(&[
+        link(1, "tailscale0", Some("tun")),
+        link(2, "wg0", Some("wireguard")),
+        link(3, "docker0", Some("bridge")),
+        link(4, "blue", Some("vrf")),
+        link(5, "ipv0", Some("ipvlan")),
+        link(6, "ens3", None),
+    ]);
+    assert_eq!(
+        fixed,
+        BTreeSet::from(["docker0", "tailscale0", "wg0"].map(str::to_owned))
+    );
+    // Enslaved to another link (a VRF, a bridge, a bond), it is not proven.
+    let mastered = [
+        (1, "tailscale0", "tun"),
+        (2, "wg0", "wireguard"),
+        (3, "br0", "bridge"),
+    ]
+    .map(|(index, name, kind)| crate::host::NetworkInterface {
+        master: Some(4),
+        ..link(index, name, Some(kind))
+    });
+    assert_eq!(fixed_ingress_interfaces(&mastered), BTreeSet::new());
+}
+
+/// Owner decision, 2026-12-30: OUTPUT translation and POSTROUTING masquerade
+/// act on locally generated traffic only, which arrives on `lo`, so a TCP
+/// allow from a zone with subnets and proven links is not on that path. What
+/// prerouting and INPUT do to the link's own traffic is judged as before.
+#[test]
+fn a_tcp_zone_allow_on_fixed_links_is_not_on_the_locally_generated_path() {
+    let translation = || {
+        with(
+            dport(22),
+            vec![s(Statement::Translate {
+                family: None,
+                kind: TranslationKind::Dnat,
+                address: Some("172.18.0.9".parse().unwrap()),
+                port: Some(5432),
+                literal: true,
+            })],
+        )
+    };
+    let local_origin = || {
+        let masquerade = vec![s(Statement::Translate {
+            family: None,
+            kind: TranslationKind::Masquerade,
+            address: None,
+            port: None,
+            literal: false,
+        })];
+        vec![
+            base("output", Hook::Output, -100, vec![rule(1, translation())]),
+            base(
+                "postrouting",
+                Hook::Postrouting,
+                100,
+                vec![rule(2, masquerade)],
+            ),
+        ]
+    };
+    let from = |source: crate::Selector, protocol, subnet: bool, interfaces: &[&str]| {
+        let mut operation = allow(protocol, 22, "172.18.0.0/16", None);
+        if let PlanOperation::EnsureRule {
+            source: selector,
+            source_interfaces,
+            source_subnets,
+            ..
+        } = &mut operation
+        {
+            *selector = source;
+            if !subnet {
+                source_subnets.clear();
+            }
+            *source_interfaces = interfaces
+                .iter()
+                .map(|name| crate::InterfaceSelector::Exact((*name).into()))
+                .collect();
+        }
+        operation
+    };
+    let zone = || crate::Selector::Zone("app".into());
+    let bridge = "br-app";
+    let ok = || from(zone(), Protocol::Tcp, true, &[bridge]);
+    assert!(findings_with_fixed(ok(), local_origin(), &[bridge]).is_empty());
+    let cidr = || crate::Selector::Cidr("172.18.0.0/16".parse().unwrap());
+    for (operation, fixed) in [
+        (from(zone(), Protocol::Udp, true, &[bridge]), &[bridge][..]),
+        // A link not proven: unobserved, of another kind, or enslaved.
+        (ok(), &[]),
+        (
+            from(zone(), Protocol::Tcp, true, &[bridge, "blue"]),
+            &[bridge],
+        ),
+        // Any interface, `lo` among them, or no subnet.
+        (from(zone(), Protocol::Tcp, true, &[]), &[bridge]),
+        (
+            from(zone(), Protocol::Tcp, true, &[bridge, "lo"]),
+            &[bridge, "lo"],
+        ),
+        (from(zone(), Protocol::Tcp, false, &[bridge]), &[bridge]),
+        // Not a zone.
+        (from(cidr(), Protocol::Tcp, true, &[]), &[bridge]),
+        (from(cidr(), Protocol::Tcp, true, &[bridge]), &[bridge]),
+    ] {
+        assert!(
+            !findings_with_fixed(operation.clone(), local_origin(), fixed).is_empty(),
+            "{operation:?} {fixed:?}"
+        );
+    }
+    // The link's own traffic is translated or dropped: still a conflict.
+    for chain in [
+        base(
+            "prerouting",
+            Hook::Prerouting,
+            -100,
+            vec![rule(1, with(vec![iif(bridge)], translation()))],
+        ),
+        base(
+            "input",
+            Hook::Input,
+            0,
+            vec![rule(1, vec![iif(bridge), s(Statement::Drop)])],
+        ),
+    ] {
+        let found = findings_with_fixed(ok(), vec![chain.clone()], &[bridge]);
+        assert!(!found.is_empty(), "{}", chain.name);
+    }
+}
+
+/// A mark write whose text is proven is not a rewrite to report; any other
+/// still is.
+#[test]
+fn a_proven_mark_write_is_not_reported() {
+    let before = |statement: Statement| {
+        findings(
+            tcp(22),
+            vec![base(
+                "pre",
+                Hook::Prerouting,
+                -150,
+                vec![rule(1, vec![s(statement)])],
+            )],
+        )
+    };
+    assert!(before(Statement::Mark).is_empty());
+    let rewrite = before(Statement::Rewrite {
+        field: RewriteField::Other,
+        address: None,
+        port: None,
+        detail: "xt target CONNMARK".into(),
+    });
+    assert!(!rewrite.is_empty());
+}
+
+fn class_of(ports: &[(u16, u16)]) -> Class {
+    Class {
+        saddr: vec!["198.51.100.0/24".parse().unwrap()],
+        daddr: vec!["192.0.2.10/32".parse().unwrap()],
+        ports: ports.to_vec(),
+        iif: NameSet::AllExcept(BTreeSet::new()),
+        oif: NameSet::AllExcept(BTreeSet::new()),
+        ct: CT_NEW,
+        dtype: TYPE_ALL,
+        uncertain: false,
+        unproved: false,
+        marked: false,
+        converted: false,
+    }
+}
+
+#[test]
+fn dedup_joins_the_exact_union_of_ports() {
+    for (left, right, union) in [
+        // Overlapping, adjacent, disjoint, contained, and equal.
+        (vec![(1, 10)], vec![(5, 20)], vec![(1, 20)]),
+        (vec![(1, 10)], vec![(11, 20)], vec![(1, 20)]),
+        (vec![(1, 10)], vec![(12, 20)], vec![(1, 10), (12, 20)]),
+        (vec![(1, 100)], vec![(5, 6)], vec![(1, 100)]),
+        (vec![(22, 22)], vec![(22, 22)], vec![(22, 22)]),
+        (
+            vec![(0, 0), (65535, 65535)],
+            vec![(1, 65534)],
+            vec![(0, 65535)],
+        ),
+    ] {
+        let joined = dedup(vec![class_of(&left), class_of(&right)]);
+        assert_eq!(joined, vec![class_of(&union)], "{left:?} {right:?}");
+    }
+}
+
+#[test]
+fn dedup_keeps_classes_that_differ_in_anything_but_ports() {
+    let changes: [fn(&mut Class); 10] = [
+        |class| class.saddr = vec!["203.0.113.0/24".parse().unwrap()],
+        |class| class.daddr = vec!["192.0.2.11/32".parse().unwrap()],
+        |class| class.iif = NameSet::Only(BTreeSet::from(["eth0".to_owned()])),
+        |class| class.oif = NameSet::Only(BTreeSet::from(["eth0".to_owned()])),
+        |class| class.ct = CT_ESTABLISHED,
+        |class| class.dtype = TYPE_ALL & !TYPE_LOCAL,
+        |class| class.uncertain = true,
+        |class| class.unproved = true,
+        |class| class.marked = true,
+        |class| class.converted = true,
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut other = class_of(&[(23, 23)]);
+        change(&mut other);
+        let kept = dedup(vec![class_of(&[(22, 22)]), other.clone()]);
+        assert_eq!(kept.len(), 2, "field {index}");
+        assert!(kept.contains(&other), "field {index}");
+        assert!(kept.contains(&class_of(&[(22, 22)])), "field {index}");
+    }
+}
+
+/// Two branches of a chain that differ only in their ports are joined before
+/// the next rule: the drop behind them sees both.
+#[test]
+fn a_later_drop_sees_the_joined_ports() {
+    let mut operation = tcp(22);
+    if let PlanOperation::EnsureRule { ports, .. } = &mut operation {
+        *ports = PortScope::Specific(vec![PortRange { start: 22, end: 23 }]);
+    }
+    for port in [22, 23] {
+        let mut split = vec![opaque()];
+        split.extend(dport(22));
+        split.push(s(Statement::Continue));
+        let mut drop = dport(port);
+        drop.push(s(Statement::Drop));
+        let found = findings(
+            operation.clone(),
+            vec![base(
+                "INPUT",
+                Hook::Input,
+                0,
+                vec![rule(1, split), rule(2, drop)],
+            )],
+        );
+        assert!(!found.is_empty(), "{port}");
+        assert!(
+            found.iter().all(|found| found.detail.contains("handle 2")),
+            "{port}: {found:?}"
         );
     }
 }

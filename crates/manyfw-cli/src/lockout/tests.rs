@@ -445,6 +445,7 @@ fn held_addresses_keep_the_dump_order_of_each_interface() {
         scope: AddressScope::Universe,
     };
     let links = [NetworkInterface {
+        master: None,
         index: 3,
         name: "eth1".into(),
         administrative_state: InterfaceState::Up,
@@ -570,6 +571,7 @@ fn a_dnat_to_a_local_address_is_judged_by_the_listening_sockets() {
 #[test]
 fn vrf_devices_are_the_links_of_that_kind() {
     let link = |name: &str, kind: Option<&str>| NetworkInterface {
+        master: None,
         index: 1,
         name: name.into(),
         administrative_state: manyfw_core::host::InterfaceState::Down,

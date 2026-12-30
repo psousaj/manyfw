@@ -677,6 +677,13 @@ fn map_links(messages: Vec<LinkMessage>) -> Result<(Vec<NetworkInterface>, bool)
                 _ => None,
             });
         records.push(NetworkInterface {
+            master: message
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    LinkAttribute::Controller(index) if *index != 0 => Some(*index),
+                    _ => None,
+                }),
             index: message.header.index,
             name,
             administrative_state: if message.header.flags.contains(LinkFlags::Up) {

@@ -26,6 +26,30 @@ fn link_admin_and_operational_states_remain_distinct() {
     assert_eq!(records[0].operational_state, InterfaceState::Down);
 }
 
+/// An enslaved link proves nothing about its ingress (ADR-0007, 2026-12-30).
+#[test]
+fn a_links_master_is_reported() {
+    let link = |index, attributes| {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message.attributes = attributes;
+        message
+    };
+    let (records, _) = map_links(vec![
+        link(
+            5,
+            vec![
+                LinkAttribute::IfName("tun0".into()),
+                LinkAttribute::Controller(7),
+            ],
+        ),
+        link(6, vec![LinkAttribute::IfName("tun1".into())]),
+    ])
+    .unwrap();
+    assert_eq!(records[0].master, Some(7));
+    assert_eq!(records[1].master, None);
+}
+
 /// The lockout check gates on this kind.
 #[test]
 fn a_vrf_link_has_the_kind_vrf() {

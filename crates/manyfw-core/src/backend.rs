@@ -29,8 +29,8 @@ pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
     TranslationKind, VerdictMapEntry, VerifiedDnat, always_local_delivery, destination_needs_input,
-    foreign_forward_obstacle, foreign_input_obstacle, normalize_protocol, plan_local_delivery,
-    plan_local_sources,
+    fixed_ingress_interfaces, foreign_forward_obstacle, foreign_input_obstacle, normalize_protocol,
+    plan_local_delivery, plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -2284,6 +2284,20 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 &mut reasons,
                 &mut unknowns,
             ),
+            Selector::Docker(selector)
+                if runs_in_host_network(selector, &docker_snapshot.containers) =>
+            {
+                let detail = format!(
+                    "rule {}: docker:{} runs in the host network namespace, so it has no publication for this rule to match; name host:self (with the ports)",
+                    rule.id,
+                    selector.strip_prefix("docker:").unwrap_or(selector)
+                );
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+                Vec::new()
+            }
             Selector::Docker(selector) => docker_rule_paths(
                 rule,
                 selector,
@@ -3366,6 +3380,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     let mut nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
     nat_warnings.extend(kept_port_warnings(&operations));
     let mut input_warnings = input_default_warnings(&operations, &host_snapshot);
+    if policy_consumes_docker_evidence(&input.policy) {
+        input_warnings.extend(host_network_notice(&docker_snapshot));
+    }
     let mut coexistence = Vec::new();
     let mut managers = Vec::new();
     if !coexisting_input_chains.is_empty() {
@@ -3912,6 +3929,19 @@ type RulePath = (
     Vec<docker::ContainerAddress>,
 );
 
+/// Whether a running container of the `docker:` identity is on the host's
+/// network.
+fn runs_in_host_network(selector: &str, containers: &[docker::ContainerObservation]) -> bool {
+    containers.iter().any(|container| {
+        container.network_mode == docker::NetworkMode::Host
+            && container.operational_status == docker::OperationalStatus::Running
+            && container.lifecycle == docker::LifecycleState::Running
+            && container.logical_identity.as_ref().is_some_and(|identity| {
+                identity.value == selector || identity.value == format!("docker:{selector}")
+            })
+    })
+}
+
 /// Schema v2 `docker:` destinations (ADR-0007 4.4): FORWARD on each DNAT'd
 /// publication, as in v1, and INPUT for the identity's host-network
 /// containers, whose services listen on this host's own addresses.
@@ -3930,10 +3960,7 @@ fn v2_docker_paths(
                 identity.value == selector || identity.value == format!("docker:{selector}")
             })
     };
-    let host_network = containers
-        .iter()
-        .filter(identity)
-        .any(|container| container.network_mode == docker::NetworkMode::Host);
+    let host_network = runs_in_host_network(selector, containers);
     let published = containers
         .iter()
         .filter(identity)
@@ -4404,7 +4431,14 @@ fn docker_rule_paths(
         }
         let verified_nat_custom_network = endpoint.mechanism == docker::PublicationMechanism::Nat
             && matches!(endpoint.network_mode, docker::NetworkMode::Custom(_));
-        if endpoint.network_mode != docker::NetworkMode::Bridge && !verified_nat_custom_network {
+        // A failed verification is the cause to report, not the network mode.
+        let unverified = matches!(endpoint.network_mode, docker::NetworkMode::Custom(_))
+            && matches!(&endpoint.mechanism, docker::PublicationMechanism::Unknown(reason)
+                if reason.starts_with(docker::UNVERIFIED_DNAT_PREFIX));
+        if endpoint.network_mode != docker::NetworkMode::Bridge
+            && !verified_nat_custom_network
+            && !unverified
+        {
             reasons.push(BlockReason::Unknown {
                 detail: format!(
                     "Docker publication mode {:?} is not safely attributable for rule {}",
@@ -6289,12 +6323,17 @@ pub fn policy_consumes_docker_evidence(policy: &NormalizedPolicy) -> bool {
 /// only diagnostics and limitations must be `IdentityUnresolved`, and the
 /// networks must be observed completely. A `docker:` source keeps the strict
 /// rule: it is matched by identity.
+///
+/// The one other limitation forgiven is the one host-network containers raise
+/// (owner decision 2026-12-30): they publish nothing through Docker, so they
+/// hide no publication, bridge, or container address. It must be fully
+/// explained by the observation ([`host_network_gap_explained`]).
 pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult) -> bool {
     // Whatever the outcome says, a collection with a gap other than
-    // unidentified containers is not complete: a failed network listing
-    // (a `NetworkDiscovery` that is not Complete), a host-network container
-    // whose listeners need host discovery, an inspection failure, or any
-    // other limitation or diagnostic.
+    // unidentified or host-network containers is not complete: a failed
+    // network listing (a `NetworkDiscovery` that is not Complete), an
+    // inspection failure, or any other limitation or diagnostic.
+    let host_network_explained = host_network_gap_explained(docker);
     let only_identities = docker
         .diagnostics
         .iter()
@@ -6302,7 +6341,11 @@ pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult)
         && docker
             .limitations
             .iter()
-            .all(|limitation| *limitation == docker::Limitation::IdentityUnresolved);
+            .all(|limitation| match limitation {
+                docker::Limitation::IdentityUnresolved => true,
+                docker::Limitation::HostNetworkRequiresHostDiscovery => host_network_explained,
+                _ => false,
+            });
     if docker.outcome == docker::CollectionOutcome::Complete
         && docker.completeness == docker::Completeness::Complete
     {
@@ -6320,6 +6363,70 @@ pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult)
             .networks
             .as_ref()
             .is_some_and(|networks| networks.outcome == docker::CollectionOutcome::Complete)
+}
+
+/// Whether the observation's host-network limitation hides nothing a consumer
+/// of publications, bridges, and container addresses reads: some container's
+/// mode is exactly `host`, none of those has a publication endpoint or an
+/// address of its own, and every other container's mode is known, a
+/// `container:` one naming an observed container. The engine adapter reports a
+/// mode it did not read as `unknown`.
+fn host_network_gap_explained(docker: &docker::DockerDiscoveryResult) -> bool {
+    let all = docker.containers.iter().collect::<Vec<_>>();
+    let mut host_network = false;
+    for container in &all {
+        match &container.network_mode {
+            docker::NetworkMode::Host => {
+                if !container.observed_endpoints.is_empty() || !container.addresses.is_empty() {
+                    return false;
+                }
+                host_network = true;
+            }
+            docker::NetworkMode::Bridge | docker::NetworkMode::None => {}
+            docker::NetworkMode::Custom(name) if name != "unknown" => {}
+            docker::NetworkMode::Container(target)
+                if !docker_source::resolve_container_target(target, &all).is_empty() => {}
+            docker::NetworkMode::Custom(_)
+            | docker::NetworkMode::Container(_)
+            | docker::NetworkMode::Unknown(_) => return false,
+        }
+    }
+    host_network
+}
+
+/// The plan notice naming the containers on the host's network (owner
+/// decision 2026-12-30). It says which rules govern their ports and nothing
+/// about which ports those are: ManyFW maps no listener to a container here.
+fn host_network_notice(docker: &docker::DockerDiscoveryResult) -> Option<String> {
+    let names = docker
+        .containers
+        .iter()
+        .filter(|container| {
+            container.network_mode == docker::NetworkMode::Host
+                && container.operational_status != docker::OperationalStatus::Stopped
+        })
+        .map(|container| {
+            container
+                .names
+                .first()
+                .map(String::as_str)
+                .or_else(|| {
+                    container
+                        .logical_identity
+                        .as_ref()
+                        .map(|identity| identity.value.as_str())
+                })
+                .unwrap_or(&container.instance.id)
+                .escape_default()
+                .to_string()
+        })
+        .collect::<BTreeSet<_>>();
+    (!names.is_empty()).then(|| {
+        format!(
+            "containers on the host's network ({}): their ports are this host's ports, governed by host:self INPUT rules and by the default where no rule matches",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 /// Why a dstnat entry collides with Docker (ADR-0007 4.7; #65 stage 4 and

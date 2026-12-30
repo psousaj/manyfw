@@ -16,6 +16,7 @@ fn network(name: &str, bridge: &str, subnet: &str, gateway: &str) -> docker::Net
 
 fn link(name: &str, index: u32) -> NetworkInterface {
     NetworkInterface {
+        master: None,
         index,
         name: name.into(),
         administrative_state: InterfaceState::Up,
