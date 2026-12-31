@@ -266,6 +266,27 @@ class SyntaxTests(unittest.TestCase):
             for name in re.findall(r"\$(?:LIB|KVM_DIR/lib)/([a-z0-9_.-]+\.(?:sh|py))", text):
                 self.assertTrue((KVM / "lib" / name).is_file(), f"{path.name}: {name}")
 
+    def test_no_suite_defines_a_function_twice(self):
+        # Every library a suite sources shares one namespace: a second
+        # definition silently replaces the first for every caller. The one
+        # override meant is `die`, which adds evidence to vm-lib's.
+        for suite in sorted((KVM / "suites").glob("*.sh")):
+            text = suite.read_text(encoding="utf-8")
+            sourced = re.findall(
+                r'(?m)^source "\$(?:LIB|KVM_DIR/lib|SCRIPT_DIR/\.\./lib)/([a-z0-9_.-]+)"$', text)
+            self.assertEqual(len(sourced), len(re.findall(r'(?m)^\s*(?:source|\.) "?\$', text)),
+                             f"{suite.name} sources a file this check does not follow")
+            defined = {}
+            for path in (*(KVM / "lib" / name for name in sourced), suite):
+                for name in re.findall(r"(?m)^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\)",
+                                       path.read_text(encoding="utf-8")):
+                    defined.setdefault(name, []).append(path.name)
+            if defined.get("die", [])[:1] == ["vm-lib.sh"] and len(defined["die"]) == 2:
+                del defined["die"]
+            with self.subTest(suite.name):
+                self.assertEqual(
+                    {name: paths for name, paths in defined.items() if len(paths) > 1}, {})
+
     def test_a_negated_check_is_never_left_to_errexit(self):
         # `! command` does not stop a `set -e` shell: it needs `|| die`.
         for path in (SUITE_PATH, *LIBRARIES):

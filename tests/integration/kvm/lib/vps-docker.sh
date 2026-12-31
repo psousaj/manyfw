@@ -701,15 +701,15 @@ vps_intent_udp() {
         --label "com.manyfw.service-id=$1" --network "$2" --publish "$3:8080/udp" \
         python:3.12-alpine python3 -u -c "$(cat "$KVM_DIR/guest/vps-udp-service.py")" serve 8080 >/dev/null
 }
-# udp_probe SOURCE HOST PORT, from the client namespace.
-udp_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-udp-service.py" probe "$1" "$2" "$3"; }
+# udp_service_probe SOURCE HOST PORT, from the client namespace.
+udp_service_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-udp-service.py" probe "$1" "$2" "$3"; }
 # expect_intent_udp STAGE PORT: the allowed source only, IPv4 and IPv6.
 expect_intent_udp() {
-    wait_until 60 "UDP port $2 over IPv4 from the allowed source ($1)" udp_probe 198.18.51.2 198.18.51.1 "$2"
-    wait_until 60 "UDP port $2 over IPv6 from the allowed source ($1)" udp_probe 2001:db8:77::2 2001:db8:77::1 "$2"
-    guest_fails udp_probe 198.18.51.3 198.18.51.1 "$2" >"$scenario_dir/$1-udp-other4.txt" 2>&1 \
+    wait_until 60 "UDP port $2 over IPv4 from the allowed source ($1)" udp_service_probe 198.18.51.2 198.18.51.1 "$2"
+    wait_until 60 "UDP port $2 over IPv6 from the allowed source ($1)" udp_service_probe 2001:db8:77::2 2001:db8:77::1 "$2"
+    guest_fails udp_service_probe 198.18.51.3 198.18.51.1 "$2" >"$scenario_dir/$1-udp-other4.txt" 2>&1 \
         || die "UDP port $2 answers a source no rule allows over IPv4 ($1)"
-    guest_fails udp_probe 2001:db8:77::3 2001:db8:77::1 "$2" >"$scenario_dir/$1-udp-other6.txt" 2>&1 \
+    guest_fails udp_service_probe 2001:db8:77::3 2001:db8:77::1 "$2" >"$scenario_dir/$1-udp-other6.txt" 2>&1 \
         || die "UDP port $2 answers a source no rule allows over IPv6 ($1)"
     ok "$1: UDP port $2 answers the allowed source only, IPv4 and IPv6"
 }
@@ -836,8 +836,8 @@ scenario_docker_published_intent_without_reapply() {
     # Positive controls, before any policy.
     wait_until 60 'the published port over IPv4' client_probe 198.18.51.3 198.18.51.1 18080
     wait_until 60 'the published port over IPv6' client_probe 2001:db8:77::3 2001:db8:77::1 18080
-    wait_until 60 'the published UDP port over IPv4' udp_probe 198.18.51.3 198.18.51.1 18086
-    wait_until 60 'the published UDP port over IPv6' udp_probe 2001:db8:77::3 2001:db8:77::1 18086
+    wait_until 60 'the published UDP port over IPv4' udp_service_probe 198.18.51.3 198.18.51.1 18086
+    wait_until 60 'the published UDP port over IPv6' udp_service_probe 2001:db8:77::3 2001:db8:77::1 18086
     wait_until 60 'the host port no rule allows containers' container_connects vps-peer 172.31.94.1 18102
     expect_container_paths before-policy vps-peer 172.31.94.1
 
