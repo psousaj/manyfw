@@ -7,7 +7,7 @@ exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
-> [v0.6.1](https://github.com/psousaj/manyfw/releases/tag/v0.6.1), runs the
+> [v0.7.0](https://github.com/psousaj/manyfw/releases/tag/v0.7.0), runs the
 > opt-in **experimental** Apply (`--experimental`) on real hosts such as a VPS:
 > a RouterOS-style policy (schema v2: INPUT, FORWARD, OUTPUT, IPv4 NAT,
 > `docker:` sources) planned from the live host in one step
@@ -17,6 +17,11 @@ UFW and firewalld instead of overwriting their rules.
 > Apply to marked disposable QEMU/KVM guests). It is experimental software: read [Experimental Apply](#experimental-apply)
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
+>
+> **New in v0.7.0:** rules that state intent (`host:published`, `docker:*`), so
+> a new Docker network, service, redeploy or reboot needs no new plan or Apply.
+> Coming from v0.6.1, plan, Apply and confirm once: until then the boot restore
+> refuses the old record.
 >
 > **New in v0.6.1:** plans on hosts with Tailscale and Docker (iptables 1.8.11,
 > containers on several networks or on the host's network); see the
@@ -72,7 +77,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.6.1                  # a specific release
+bash scripts/install.sh 0.7.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -109,7 +114,7 @@ paths, upstream security groups and other firewall managers.
 ## Experimental Apply
 
 Available since v0.4.0; on real hosts since v0.5.0. This section describes
-v0.6.0. It is opt-in
+v0.7.0. It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
 - root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the
