@@ -291,6 +291,49 @@ source (no bridge), and an unidentified container keeps blocking a policy
 with a `docker:` source (matched by identity: the decision of 2026-12-09
 above relaxes it for no other rule than the ones that never read identities).
 
+## Published ports, and containers by name form
+
+Owner decisions, 2026-12-30 (ADR-0007; contract in
+[SPECIFICATION](SPECIFICATION.md#published-ports-and-docker-lifecycle-hostpublished-docker)):
+a policy states intent, and no Docker lifecycle event needs a re-apply. What
+that admits, stated plainly:
+
+- `host:published` admits its source to the named host ports **whoever serves
+  them**: any container published there later, docker-proxy, or a host program.
+  With `port_scope = "any"` that is every listening host program (loopback
+  excluded) from that source. The kernel matches no container: a translation to
+  something else is refused at Apply and reported as drift by `forward-check`
+  only when someone runs it. The FORWARD half cannot tell that a translated
+  connection was addressed to this host, so such a translation also covers
+  transit and LAN destinations.
+- A public source (`any`, a public CIDR, the uplink) takes listed ports only,
+  and those are public whoever serves them now or later.
+- The FORWARD default's ingress exemption, and `docker:*`, admit `docker0`,
+  Docker's custom bridge names, and **every link of kind `bridge` whose name
+  starts `br-` and one hexadecimal digit** (nft wildcards only trail), which is
+  wider than Docker's `br-` and 12 hex digits: `br-ex`, `br-cam`, `br-dmz`
+  match. Creating one needs root. Planning refuses, and `forward-check`
+  reports, such a link that is not Docker's, or any admitted link with a
+  main-table default route; between such a link's creation and that report it
+  is admitted as a container bridge. Nothing is admitted from any other
+  interface.
+- Which interface is an uplink is read from the main table only (a `/0`, or a
+  route shorter than `/8` or `/16` outside private space). A host whose
+  Internet path is in another table alone (policy routing, a VPN's own table)
+  is not seen as having an uplink there, so a zone of that interface counts as
+  private and takes ranges and `port_scope = "any"`.
+- `docker:*` trusts every container, including one added later, for the ports
+  it names, whatever source address it sends (Docker grants `CAP_NET_RAW`).
+  With every port, a compromised container reaches every program listening on
+  the host's non-loopback addresses. IPv4 sources in `100.64.0.0/10` are
+  excluded.
+- A published port is never admitted to a loopback destination, so a
+  publication bound to `127.0.0.1` stays closed to other hosts even with
+  `route_localnet`.
+- A `zone:` of an exact interface with subnets, or a `cidr:`, as a
+  `host:published` source is matched by address, which any uplink can spoof
+  when the zone's interface does not bound it.
+
 ## Threat boundaries
 
 - Docker socket grants high privilege; use read-only operations where possible and document trust boundary.
@@ -1151,15 +1194,13 @@ daemon restart and again at a reboot (KVM run 51630276585, Ubuntu 24.04 guest,
 iptables backend): expect a new one at every daemon restart and reboot. ManyFW
 does not special-case it, so a source on it is then refused.
 
-A schema v2 FORWARD default also exempts container bridges that are not
-`docker:` source networks (usually `docker0`). Nothing in the plan identifies
-those beyond name and ifindex, so if their index changed across a boot,
-`forward-check` still reports drift and `status` is `degraded` until a new plan,
-even though the source sets are filled again. For `docker0` that proof cannot be
-extended: it needs the network ID, which is new at every boot. `status` then
-reports `docker_publications: drifted` (seen on the Debian 13 guest in the same
-run and again in run 51643647738, ifindex 3 to 5; there a new plan, Apply and
-confirm returned `status` to healthy).
+A schema v2 FORWARD default also exempts container bridges by name form
+(owner decision, 2026-12-30; [below](#published-ports-and-containers-by-name-form)),
+binding no ifindex, so a reboot or a recreated network is no drift. A table of
+an earlier build bound each exempted link (usually `docker0`) and reported
+`docker_publications: drifted` when its index changed across a boot (Debian 13
+guest, run 51643647738); such a record is not this build's to restore: plan,
+Apply and confirm again after the upgrade.
 
 ## Apply/rollback design gate
 

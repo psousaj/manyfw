@@ -7,7 +7,7 @@ exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
-> [v0.6.1](https://github.com/psousaj/manyfw/releases/tag/v0.6.1), runs the
+> [v0.7.0](https://github.com/psousaj/manyfw/releases/tag/v0.7.0), runs the
 > opt-in **experimental** Apply (`--experimental`) on real hosts such as a VPS:
 > a RouterOS-style policy (schema v2: INPUT, FORWARD, OUTPUT, IPv4 NAT,
 > `docker:` sources) planned from the live host in one step
@@ -17,6 +17,11 @@ UFW and firewalld instead of overwriting their rules.
 > Apply to marked disposable QEMU/KVM guests). It is experimental software: read [Experimental Apply](#experimental-apply)
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
+>
+> **New in v0.7.0:** rules that state intent (`host:published`, `docker:*`), so
+> a new Docker network, service, redeploy or reboot needs no new plan or Apply.
+> Coming from v0.6.1, plan, Apply and confirm once: until then the boot restore
+> refuses the old record.
 >
 > **New in v0.6.1:** plans on hosts with Tailscale and Docker (iptables 1.8.11,
 > containers on several networks or on the host's network); see the
@@ -72,7 +77,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.6.1                  # a specific release
+bash scripts/install.sh 0.7.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -109,7 +114,7 @@ paths, upstream security groups and other firewall managers.
 ## Experimental Apply
 
 Available since v0.4.0; on real hosts since v0.5.0. This section describes
-v0.6.0. It is opt-in
+v0.7.0. It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
 - root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the
@@ -180,6 +185,18 @@ an IPv6 rule for SSH first (for example `source = "cidr:2001:db8::/32"`,
 `destination = "host:self"`, `ports = [22]`); `plan --observe` and Apply warn
 when the policy has no IPv6 INPUT allow and the host has IPv6 addresses.
 
+On a Docker host, state intent rather than containers: `destination =
+"host:published"` admits a source to host ports whoever serves them (a
+container published today or added later), and `source = "docker:*"` lets any
+container reach this host's ports. `source = "any"` with `destination =
+"host:published"` and listed ports (`[80, 443]`) makes those ports public,
+whoever serves them. None needs a re-apply when containers or networks
+change; see
+[published ports](docs/SPECIFICATION.md#published-ports-and-docker-lifecycle-hostpublished-docker)
+for what they admit and what still needs one.
+[`examples/manyfw-published.toml`](examples/manyfw-published.toml) is such a
+policy.
+
 Install the services first with `sudo manyfw enable` (it installs the systemd or
 OpenRC units of [`packaging/`](packaging/) built into the binary; Apply refuses
 without the recovery supervisor), keep a second way in
@@ -194,8 +211,10 @@ on its own (deadline, crash, lost SSH, or a reboot while it is pending).
 may survive on its established connection (under schema v1 an explicit deny
 stalls it too). On the physical or serial console use
 `manyfw confirm <transaction-id> --console` (from a root login, not through a
-pseudo-terminal such as tmux or `sudo`'s `use_pty`). If the new connection
-fails, do not confirm: the change rolls back at the deadline.
+pseudo-terminal such as tmux or `sudo`'s `use_pty`, which is the default of
+sudo-rs, for example on Ubuntu 26.04). Tailscale SSH is not recognised as a new
+connection: use OpenSSH (over the tailnet or not) or the console. If the new
+connection fails, do not confirm: the change rolls back at the deadline.
 
 Before changing anything, Apply and `--dry-run` also simulate a new connection
 like the one you are on against the planned rules, and refuse a plan that would

@@ -156,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address,
         host_port: endpoint.host.port,
         protocol: endpoint.protocol,

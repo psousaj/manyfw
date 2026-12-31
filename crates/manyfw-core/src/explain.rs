@@ -923,6 +923,7 @@ fn evaluate_policy(
                         protocol,
                         family,
                         path.container_port,
+                        &path.host_binding,
                     )
                     .0,
                 )
@@ -1006,6 +1007,7 @@ fn evaluate_policy_for_endpoint(
                 endpoint.protocol,
                 endpoint.family,
                 endpoint.container_port,
+                &endpoint.host,
             )
         },
     );

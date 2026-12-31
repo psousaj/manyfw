@@ -1115,6 +1115,11 @@ fn the_default_drop_of_both_families_shadows_a_dual_family_allow() {
     }
 }
 
+/// No link is read: these plans verify no published port.
+fn no_links() -> super::super::LiveLinks {
+    Ok((Vec::new(), Vec::new()))
+}
+
 /// Loopback and two addresses of the KVM guests, as local sources and local
 /// delivery of a running host.
 fn configured() -> manyfw_core::backend::LocalSources {
@@ -1197,8 +1202,14 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
         ("both default drops, table live", &dual, live(&dual), "web"),
         ("both default drops, no table", &dual, shape(UFW), "web"),
     ] {
-        let forecast = boot_forecast(plan, &as_live(captured), &configured(), &configured())
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let forecast = boot_forecast(
+            plan,
+            &as_live(captured),
+            &configured(),
+            &configured(),
+            &no_links,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
         for (when, judged) in [
             ("configured", forecast.configured),
             ("before the network", forecast.before_network),
@@ -1248,7 +1259,8 @@ fn a_forecast_that_depends_on_the_addresses_has_both_outcomes() {
         .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
     let (_, plan) = accepted(shape(UFW), &ssh(22));
     let captured = crate::observe::tests::as_live(captured);
-    let forecast = boot_forecast(&plan, &captured, &configured(), &configured()).unwrap();
+    let forecast =
+        boot_forecast(&plan, &captured, &configured(), &configured(), &no_links).unwrap();
     assert_eq!(forecast.configured.unwrap()[0].rule, "ssh");
     assert_eq!(forecast.before_network.unwrap(), []);
 }
@@ -1267,8 +1279,14 @@ fn a_forecast_takes_away_only_the_confirmed_plans_table() {
     );
     let (_, other) = accepted(empty, &ssh(2222));
     let forecast = |captured| {
-        boot_forecast(&plan, &as_live(captured), &configured(), &configured())
-            .map_err(|error| error.to_string())
+        boot_forecast(
+            &plan,
+            &as_live(captured),
+            &configured(),
+            &configured(),
+            &no_links,
+        )
+        .map_err(|error| error.to_string())
     };
     let judged = forecast(with_table(shape(UFW), listed(&plan))).unwrap();
     assert_eq!(judged.configured, Ok(Vec::new()));
@@ -1325,6 +1343,7 @@ fn a_forecast_takes_away_a_docker_source_table_with_its_elements() {
             &as_live(with_table(shape("ufw-with-docker-iptables"), table)),
             &configured(),
             &configured(),
+            &no_links,
         )
         .map_err(|error| error.to_string())
     };

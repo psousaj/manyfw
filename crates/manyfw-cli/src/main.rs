@@ -172,7 +172,10 @@ established connection, so confirming from it would make a lockout permanent. If
 fails, do not confirm: the change rolls back at the deadline.\n\n\
 On the physical or serial console, where no connection carries the command, use --console; it \
 needs a controlling terminal that is /dev/ttyN, /dev/ttyS*, /dev/ttyAMA* or /dev/hvc*, never a \
-pseudo-terminal (tmux, screen, or sudo's use_pty)."
+pseudo-terminal (tmux, screen, or sudo's use_pty, the default of sudo-rs on Ubuntu 26.04: log \
+in as root on the console).\n\n\
+Tailscale SSH is not recognised as a new connection (no inbound SSH socket carries it): confirm \
+from an OpenSSH connection, over the tailnet or not, or from the console."
     )]
     Confirm {
         /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
@@ -955,6 +958,12 @@ fn run_plan_observe(file: &std::path::Path, bind: bool) -> Result<(), Box<dyn st
     for reason in reasons {
         eprintln!("plan is blocked: {}", escape_terminal_text(&reason));
     }
+    if !nft_apply::recovery_supervisor_ready() {
+        eprintln!(
+            "note: Apply and --dry-run would refuse: {}",
+            nft_apply::RECOVERY_SUPERVISOR_REQUIRED
+        );
+    }
     Ok(())
 }
 
@@ -1389,7 +1398,7 @@ fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<Str
 /// it (ADR-0007 2.2).
 /// A session the new rules would cut may survive through its established
 /// connection, so a confirmation from it makes a lockout permanent.
-const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; `manyfw confirm` refuses a connection that was already open when the change was applied; on the physical or serial console use `manyfw confirm <transaction> --console`; if the new connection fails, do not confirm: the change rolls back at the deadline";
+const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; `manyfw confirm` refuses a connection that was already open when the change was applied, and does not recognise Tailscale SSH (use OpenSSH); on the physical or serial console use `manyfw confirm <transaction> --console` (not through sudo with use_pty, the default of sudo-rs); if the new connection fails, do not confirm: the change rolls back at the deadline";
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
 /// what a deny does to existing connections and to recovery.
@@ -1645,7 +1654,7 @@ fn apply_warnings(
             )
         };
         warnings.push(format!(
-            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept: a closed publication stays reachable from containers on those bridges (other Docker networks, and hairpin connections) and from this host itself, whose traffic never crosses FORWARD. Established connections survive until they close; ManyFW never flushes conntrack."
+            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept: a closed publication stays reachable from containers on those bridges (other Docker networks, and hairpin connections from a target's own network only when Docker translates them, as with `userland-proxy: false`; otherwise they arrive at INPUT, where the INPUT rules and default decide) and from this host itself, whose traffic never crosses FORWARD. Established connections survive until they close; ManyFW never flushes conntrack."
         ));
     }
     if has_forward_rules && bundle_has_docker_forward_rules(bundle, Some(manyfw_core::Action::Deny))

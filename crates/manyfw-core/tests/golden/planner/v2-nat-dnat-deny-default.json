@@ -148,12 +148,7 @@
           "lo"
         ],
         "managed_resource": "manyfw-forward-v4",
-        "bridge_links": [
-          {
-            "name": "docker0",
-            "ifindex": 100
-          }
-        ]
+        "docker_bridges": true
       }
     },
     {
@@ -172,12 +167,7 @@
           "lo"
         ],
         "managed_resource": "manyfw-forward-v6",
-        "bridge_links": [
-          {
-            "name": "docker0",
-            "ifindex": 100
-          }
-        ]
+        "docker_bridges": true
       }
     },
     {
@@ -279,6 +269,7 @@
     "ManyFW NAT entries are rules of its own nat chains in inet manyfw: dstnat on prerouting at priority -110 and srcnat on postrouting at priority 90, before Docker's (-100 and 100); the kernel keeps a connection's first NAT mapping, so a later translation of the same connection does not apply. NAT is IPv4 only. Each dnat or redirect derives a filter accept of exactly the connections it translated (ct status dnat, the original destination and ports, the translated destination and port), on INPUT for a redirect or a target this host delivers, on FORWARD otherwise; it follows the explicit rules of its chain, so an explicit deny still wins, and precedes the defaults. ManyFW never changes the forwarding sysctls",
     "NAT entry game derives a Forward accept: connections it translated (ct status dnat, original udp port 27015) from any source to 10.8.0.2 port 27015, after the Forward rules and before the default",
     "NAT entry game (priority 10) in ManyFW's dstnat (prerouting, priority -110): udp port 27015 from any to host:local-address:203.0.113.10: dnat to 10.8.0.2",
+    "Docker bridges are admitted by name form: docker0, the custom bridge names Docker lists now, and every link of kind bridge whose name starts `br-` and one hexadecimal digit (Docker writes `br-` and twelve). A network created later needs no re-plan; a link of that form that is not Docker's, or carries a default route, is refused now and is drift in forward-check",
     "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
     "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, ICMPv6 neighbor discovery/router advertisements, and (IPv6) DHCPv6 server replies from link-local addresses",
     "foreign manager resources are preserved and global atomicity is not assumed"

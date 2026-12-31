@@ -1621,7 +1621,11 @@ fn after_a_reboot_the_forward_exemption_follows_only_the_proven_source_bridges()
     use manyfw_core::docker::{
         CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation,
     };
-    let plan = golden_plan(FORWARD_GOLDEN);
+    // The bound bridges of a record of v0.6.1's form.
+    let plan = super::with_bound_bridges(
+        &golden_plan(FORWARD_GOLDEN),
+        &[("br-0123456789ab", 101), ("docker0", 100)],
+    );
     let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
         id: Some(format!("{name}-id")),
         name: name.into(),
@@ -1676,7 +1680,13 @@ fn after_a_reboot_the_forward_exemption_follows_only_the_proven_source_bridges()
     let unproven = refused(Unproven::Mismatch("recreated".to_owned()));
     let gap = refused(Unproven::EvidenceGap("no boot ID".to_owned()));
     let judge = |source: &SourceLinks, live: LiveLinks| {
-        crate::nft_apply::check_forward_exemptions_in(&plan, source, &docker, &live)
+        crate::nft_apply::check_forward_exemptions_in(
+            &plan,
+            source,
+            &docker,
+            &live,
+            &super::default_route,
+        )
     };
     let check = |source: &SourceLinks, live: LiveLinks| judge(source, live).unwrap();
     assert_eq!(check(&proven, links(100, 7)), None);

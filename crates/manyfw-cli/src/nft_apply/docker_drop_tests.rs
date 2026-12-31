@@ -91,7 +91,9 @@ fn transaction(containers: Vec<ContainerObservation>) -> TransactionPlan {
 }
 
 fn final_check(plan: &TransactionPlan, live: DockerDiscoveryResult) -> TxResult<()> {
-    validate_forward_targets_from(plan, || live, || Ok((Vec::new(), Vec::new())))
+    validate_forward_targets_from(plan, || live, || Ok((Vec::new(), Vec::new())), &|| {
+        Ok(Vec::new())
+    })
 }
 
 fn forward_check(plan: &TransactionPlan, live: &DockerDiscoveryResult) -> TxResult<Option<String>> {
@@ -100,6 +102,7 @@ fn forward_check(plan: &TransactionPlan, live: &DockerDiscoveryResult) -> TxResu
         live,
         &Ok((Vec::new(), Vec::new())),
         &Default::default(),
+        &|| Ok(Vec::new()),
     )
 }
 

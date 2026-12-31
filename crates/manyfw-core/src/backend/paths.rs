@@ -120,6 +120,11 @@ pub struct VerifiedDnat {
     /// same interfaces, so its domain is the DNAT's (#65 stage-2 Opus audit).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_ingress: Vec<String>,
+    /// The link whose subnet holds the targets, when known: where a
+    /// `host:published` allow's forwarded connection leaves. Only that
+    /// rule's probes read it; unknown keeps every output interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<String>,
 }
 
 /// This host's local sources: its addresses and the prefixes of routes that
@@ -1020,18 +1025,30 @@ fn type_bit(value: AddressType) -> u8 {
     }
 }
 
+/// Interface names. An entry of `Only` ending in `*` stands for every name
+/// with that prefix: only a `docker:*` allow's Docker bridge patterns.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum NameSet {
     Only(BTreeSet<String>),
     AllExcept(BTreeSet<String>),
 }
 
+/// Whether the `Only` entries `names` hold the exact `name`.
+fn holds_name(names: &BTreeSet<String>, name: &str) -> bool {
+    names.contains(name)
+        || names
+            .iter()
+            .filter_map(|entry| entry.strip_suffix('*'))
+            .any(|prefix| name.starts_with(prefix))
+}
+
 impl NameSet {
     fn split(&self, names: &BTreeSet<String>) -> (Option<NameSet>, Option<NameSet>) {
         match self {
             NameSet::Only(current) => {
-                let inside = current
-                    .intersection(names)
+                let inside = names
+                    .iter()
+                    .filter(|name| holds_name(current, name))
                     .cloned()
                     .collect::<BTreeSet<_>>();
                 let outside = current.difference(names).cloned().collect::<BTreeSet<_>>();
@@ -1041,7 +1058,11 @@ impl NameSet {
                 )
             }
             NameSet::AllExcept(excluded) => {
-                let inside = names.difference(excluded).cloned().collect::<BTreeSet<_>>();
+                let inside = names
+                    .iter()
+                    .filter(|name| !holds_name(excluded, name))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
                 let outside = excluded.union(names).cloned().collect::<BTreeSet<_>>();
                 (
                     (!inside.is_empty()).then_some(NameSet::Only(inside)),
@@ -1075,10 +1096,36 @@ impl NameSet {
         {
             return None;
         }
-        let (inside, outside): (BTreeSet<_>, BTreeSet<_>) = current
-            .iter()
-            .cloned()
-            .partition(|name| names.contains(name) || covered(name));
+        let mut inside = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        for entry in current {
+            let Some(prefix) = entry.strip_suffix('*') else {
+                if names.contains(entry) || covered(entry) {
+                    inside.insert(entry.clone());
+                } else {
+                    outside.insert(entry.clone());
+                }
+                continue;
+            };
+            if covered(&prefix.to_owned()) {
+                inside.insert(entry.clone());
+                continue;
+            }
+            // A narrower foreign prefix or name takes only its part.
+            inside.extend(
+                prefixes
+                    .iter()
+                    .filter(|narrower| narrower.starts_with(prefix))
+                    .map(|narrower| format!("{narrower}*")),
+            );
+            inside.extend(
+                names
+                    .iter()
+                    .filter(|name| name.starts_with(prefix))
+                    .cloned(),
+            );
+            outside.insert(entry.clone());
+        }
         Some((
             (!inside.is_empty()).then_some(NameSet::Only(inside)),
             (!outside.is_empty()).then_some(NameSet::Only(outside)),
@@ -1088,12 +1135,32 @@ impl NameSet {
     fn intersection(&self, other: &NameSet) -> Option<NameSet> {
         let result = match (self, other) {
             (NameSet::Only(left), NameSet::Only(right)) => {
-                NameSet::Only(left.intersection(right).cloned().collect())
+                let mut both = BTreeSet::new();
+                for (entries, others) in [(left, right), (right, left)] {
+                    both.extend(
+                        entries
+                            .iter()
+                            .filter(|entry| match entry.strip_suffix('*') {
+                                None => holds_name(others, entry),
+                                // The narrower of two nested prefixes.
+                                Some(prefix) => others.iter().any(|other| {
+                                    other
+                                        .strip_suffix('*')
+                                        .is_some_and(|wider| prefix.starts_with(wider))
+                                }),
+                            })
+                            .cloned(),
+                    );
+                }
+                NameSet::Only(both)
             }
             (NameSet::Only(only), NameSet::AllExcept(excluded))
-            | (NameSet::AllExcept(excluded), NameSet::Only(only)) => {
-                NameSet::Only(only.difference(excluded).cloned().collect())
-            }
+            | (NameSet::AllExcept(excluded), NameSet::Only(only)) => NameSet::Only(
+                only.iter()
+                    .filter(|name| !holds_name(excluded, name))
+                    .cloned()
+                    .collect(),
+            ),
             (NameSet::AllExcept(left), NameSet::AllExcept(right)) => {
                 NameSet::AllExcept(left.union(right).cloned().collect())
             }
@@ -1106,10 +1173,10 @@ impl NameSet {
 
     fn intersects(&self, other: &NameSet) -> bool {
         match (self, other) {
-            (NameSet::Only(left), NameSet::Only(right)) => !left.is_disjoint(right),
+            (NameSet::Only(_), NameSet::Only(_)) => self.intersection(other).is_some(),
             (NameSet::Only(only), NameSet::AllExcept(excluded))
             | (NameSet::AllExcept(excluded), NameSet::Only(only)) => {
-                only.iter().any(|name| !excluded.contains(name))
+                only.iter().any(|name| !holds_name(excluded, name))
             }
             (NameSet::AllExcept(_), NameSet::AllExcept(_)) => true,
         }
@@ -1396,6 +1463,7 @@ impl Stage {
     }
 }
 
+#[derive(Clone)]
 struct Allow<'a> {
     rule_id: &'a str,
     /// False when the allow names an interface pattern: the class then
@@ -1440,6 +1508,15 @@ struct Allow<'a> {
     /// their base chain's actual priority. Every other translation keeps its
     /// meaning, a translation to the same target included.
     verified_dnat: Vec<VerifiedDnat>,
+    /// `verified_dnat` holds Docker translations of published ports that
+    /// this allow leaves to FORWARD: an INPUT allow covering them
+    /// (`host:published`, or a `host:self` beside one), and the sweep of a
+    /// published FORWARD allow. They are expected on OUTPUT too.
+    excuses_publications: bool,
+    /// With `bypass`: a `host:published` FORWARD allow's sweep for every
+    /// translation that could hand it a forwarded connection which is not
+    /// one of `verified_dnat`.
+    published_sweep: bool,
     /// The accept a ManyFW `dnat` or `redirect` entry derives (#65 stage
     /// 4): that entry's id. Its own rules in ManyFW's dstnat chain (at
     /// -110) are the one expected rewrite: chains before them see the
@@ -1508,6 +1585,18 @@ impl<'a> Allow<'a> {
                 normalize_networks(filtered)
             }
         };
+        // A `docker:*` allow, and a `host:published` one of every address,
+        // exclude CGNAT (IPv4) sources.
+        let saddr = if *family == AddressFamily::Ipv4
+            && (matches!(
+                operation,
+                PlanOperation::EnsureRule { source, .. } if crate::is_any_container(source)
+            ) || super::published_every_address(operation))
+        {
+            subtract_networks(&saddr, &[super::docker_star_excluded_sources()])
+        } else {
+            saddr
+        };
         let source_any = saddr == vec![any_network(*family)];
         // An OUTPUT rule to a `docker:` destination is refused (#65 stage-3
         // audit, item 5): an OUTPUT rule carries no container target.
@@ -1533,16 +1622,24 @@ impl<'a> Allow<'a> {
             ),
             _ => vec![(0, u16::MAX)],
         };
-        let interfaces_exact = source_interfaces
-            .iter()
-            .all(|selector| matches!(selector, InterfaceSelector::Exact(_)));
+        // A `docker:*` allow's Docker bridge patterns are modelled exactly, as
+        // prefixes: its class holds no other interface.
+        let any_container = matches!(
+            operation,
+            PlanOperation::EnsureRule { source, .. } if crate::is_any_container(source)
+        );
+        let interfaces_exact = any_container
+            || source_interfaces
+                .iter()
+                .all(|selector| matches!(selector, InterfaceSelector::Exact(_)));
         let iif = if !source_interfaces.is_empty() && interfaces_exact {
             NameSet::Only(
                 source_interfaces
                     .iter()
-                    .filter_map(|selector| match selector {
-                        InterfaceSelector::Exact(name) => Some(name.clone()),
-                        InterfaceSelector::Glob(_) => None,
+                    .map(|selector| match selector {
+                        InterfaceSelector::Exact(name) | InterfaceSelector::Glob(name) => {
+                            name.clone()
+                        }
                     })
                     .collect(),
             )
@@ -1667,6 +1764,8 @@ impl<'a> Allow<'a> {
             opened: None,
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
+            excuses_publications: false,
+            published_sweep: false,
             own_translation: None,
             bounded_zone: matches!(
                 operation,
@@ -1681,19 +1780,27 @@ impl<'a> Allow<'a> {
                 && source_interfaces.iter().all(
                     |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
                 ),
-            loopback_excluded: matches!(
-                operation,
-                PlanOperation::EnsureRule {
-                    source: crate::Selector::Docker(_),
-                    source_set: Some(_),
-                    path: PacketPath::Input,
-                    ..
-                }
-            ) && interfaces_exact
-                && !source_interfaces.is_empty()
-                && source_interfaces.iter().all(
-                    |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
-                ),
+            // A `host:published` allow is never what admits looped-back
+            // traffic: the input baseline accepts `lo` before the rules.
+            loopback_excluded: any_container
+                || matches!(
+                    operation,
+                    PlanOperation::EnsureRule { destination, .. }
+                        if crate::is_host_published(destination)
+                )
+                || (matches!(
+                    operation,
+                    PlanOperation::EnsureRule {
+                        source: crate::Selector::Docker(_),
+                        source_set: Some(_),
+                        path: PacketPath::Input,
+                        ..
+                    }
+                ) && interfaces_exact
+                    && !source_interfaces.is_empty()
+                    && source_interfaces.iter().all(
+                        |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
+                    )),
         })
     }
 
@@ -1810,6 +1917,8 @@ impl<'a> Allow<'a> {
             opened: None,
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
+            excuses_publications: false,
+            published_sweep: false,
             own_translation: Some(nat_id),
             loopback_excluded: false,
             bounded_zone: false,
@@ -2330,7 +2439,11 @@ impl<'a> Exec<'a> {
             return;
         }
         let id = self.allow.rule_id;
-        let detail = if self.allow.output_bypass {
+        let detail = if self.allow.published_sweep {
+            format!(
+                "allow rule {id} may conflict with {location}: {what} may translate a connection to a published port elsewhere than a verified DNAT of Docker; resolve the foreign rule in its owning tool before applying"
+            )
+        } else if self.allow.output_bypass {
             format!(
                 "deny rule {id} may be bypassed by {location}: {what} may change the destination the process addressed before ManyFW's OUTPUT chain decides it; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
             )
@@ -2651,7 +2764,14 @@ impl<'a> Exec<'a> {
         self.ruleset
             .local_delivery
             .as_ref()
-            .is_some_and(|delivery| names.is_subset(&delivery.fixed_ingress))
+            // A Docker bridge pattern stands for bridges, which keep their
+            // ingress.
+            .is_some_and(|delivery| {
+                names
+                    .iter()
+                    .filter(|name| !name.ends_with('*'))
+                    .all(|name| delivery.fixed_ingress.contains(name))
+            })
     }
 
     fn split(&self, condition: &Condition, class: &Class) -> (Option<Class>, Option<Class>) {
@@ -3163,7 +3283,10 @@ impl<'a> Exec<'a> {
         // chain at its own priority, is that DNAT: another rule translating
         // to the same target (from another original destination, in another
         // chain, or at another priority) is not.
-        let verified = self.stage == Stage::Prerouting
+        // Docker's OUTPUT chain runs the same rule for this host's own
+        // connections to a published port.
+        let local_output = self.allow.excuses_publications && self.stage == Stage::Output;
+        let verified = (self.stage == Stage::Prerouting || local_output)
             && kind == TranslationKind::Dnat
             && literal
             && chain.source == "nftables"
@@ -3175,8 +3298,9 @@ impl<'a> Exec<'a> {
                     && rule.handle == Some(expected.handle)
                     && self.base.family == expected.table_family
                     && self.base.table == expected.table
-                    && self.base.name == expected.base_chain
-                    && self.position.priority == Some(expected.priority)
+                    && (local_output
+                        || (self.base.name == expected.base_chain
+                            && self.position.priority == Some(expected.priority)))
                     && address.is_some_and(|address| expected.targets.contains(&address))
                     && port == Some(expected.container_port)
             });
@@ -3192,6 +3316,28 @@ impl<'a> Exec<'a> {
                 .map(String::as_str)
                 == self.allow.own_translation;
         if verified || own {
+            return None;
+        }
+        if self.allow.published_sweep {
+            if matches!(kind, TranslationKind::Dnat | TranslationKind::Redirect) {
+                let location = self.location(chain, rule.handle);
+                let target = match (kind, address) {
+                    (TranslationKind::Redirect, _) => "this host".to_owned(),
+                    (_, Some(address)) if literal => address.to_string(),
+                    _ => "an unobserved target".to_owned(),
+                };
+                let id = self.allow.rule_id;
+                self.findings.push(ConflictDiagnostic {
+                    notes: Vec::new(),
+                    subject: ConflictSubject::Other,
+                    code: "foreign_translation_published".into(),
+                    detail: format!(
+                        "allow rule {id} may conflict with {location}: it translates a connection to a published port to {target}, which is not a verified DNAT of Docker, so the rule would admit the forwarded connection to it; resolve the foreign rule in its owning tool before applying"
+                    ),
+                });
+                self.taint.daddr = true;
+                self.taint.ports = true;
+            }
             return None;
         }
         if self.mode == Mode::PreImage {
@@ -3627,12 +3773,23 @@ fn decision_stage(path: PacketPath) -> Stage {
     }
 }
 
-/// Path-sensitive analysis of one planned allow.
+/// `networks` of `family` but for loopback.
+fn not_loopback(family: AddressFamily, networks: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
+    let loopback: ipnet::IpNet = match family {
+        AddressFamily::Ipv4 => "127.0.0.0/8".parse().expect("valid network"),
+        AddressFamily::Ipv6 => "::1/128".parse().expect("valid network"),
+    };
+    subtract_networks(networks, &[loopback])
+}
+
+/// Path-sensitive analysis of one planned allow. `excused` are the Docker
+/// translations of published ports an INPUT allow leaves to FORWARD.
 fn analyze_allow(
     operation: &PlanOperation,
     path: PacketPath,
     ruleset: &ForeignRuleset,
     own_labels: &OwnLabels,
+    excused: Vec<VerifiedDnat>,
 ) -> Vec<ConflictDiagnostic> {
     let Some(mut allow) = Allow::from_operation(operation) else {
         return Vec::new();
@@ -3726,7 +3883,38 @@ fn analyze_allow(
             }
         }
     }
-    let allow = allow;
+    // A `host:published` allow never matches a loopback destination (its
+    // emitted rules exclude them). An allow of named input interfaces other
+    // than `lo` is reached by one only with `route_localnet`, and no rule
+    // that diverts or drops it can then widen what the allow admits (it
+    // admits only what reaches INPUT). So a loopback-only publication counts
+    // against neither.
+    let published = matches!(
+        operation,
+        PlanOperation::EnsureRule { destination, .. } if crate::is_host_published(destination)
+    );
+    if path == PacketPath::Input
+        && !allow.destination_known
+        && allow.own_translation.is_none()
+        && (published
+            || matches!(&allow.initial.iif, NameSet::Only(names) if !names.contains("lo")))
+    {
+        allow.initial.daddr = not_loopback(allow.family, &allow.initial.daddr);
+    }
+    if !excused.is_empty() {
+        allow.verified_dnat = excused;
+        allow.excuses_publications = true;
+    }
+    walk_allow(&allow, path, ruleset, own_labels)
+}
+
+/// The paths of one prepared allow through the foreign ruleset.
+fn walk_allow(
+    allow: &Allow,
+    path: PacketPath,
+    ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
+) -> Vec<ConflictDiagnostic> {
     let decision = decision_stage(path);
     let mut findings = Vec::new();
     // A listing that cannot be read as a whole gives no path to follow.
@@ -3831,7 +4019,7 @@ fn analyze_allow(
             let mut exec = Exec {
                 ruleset,
                 chains: &chains,
-                allow: &allow,
+                allow,
                 mode,
                 stage,
                 decision,
@@ -3997,7 +4185,7 @@ fn analyze_allow(
             exhausted |= done.exhausted;
             first.extend(done.rewrites);
         }
-        let relevant_events = relevant_rewrites(&allow, &first);
+        let relevant_events = relevant_rewrites(allow, &first);
         // The sources of the main pass. On the local path with this host's
         // sources known, the allowed traffic is generated locally only from
         // those among them, unless a source rewrite there (snat, masquerade,
@@ -4120,7 +4308,7 @@ fn analyze_allow(
         }
         // Relevance is decided per reached rewrite, not per statement: the
         // same statement reached on another hook may not lead to the allow.
-        let relevant_now = relevant_rewrites(&allow, &rewrites);
+        let relevant_now = relevant_rewrites(allow, &rewrites);
         let rewrites = rewrites
             .into_iter()
             .zip(relevant_now)
@@ -4575,6 +4763,377 @@ fn ports_text(ranges: &[(u16, u16)]) -> String {
     }
 }
 
+/// A verified DNAT the `host:published` operations of `operations` name,
+/// that translates local destinations only.
+fn published_dnats<'a>(
+    operation: &'a PlanOperation,
+    ruleset: &'a ForeignRuleset,
+) -> impl Iterator<Item = &'a VerifiedDnat> {
+    ruleset.verified_dnat.iter().filter(move |dnat| {
+        matches!(operation, PlanOperation::EnsureRule { family, protocol, ports, .. }
+            if dnat.family == *family
+                && dnat.protocol == *protocol
+                && super::port_in(ports, dnat.host_port))
+            && (dnat.local_only || dnat.host_address.is_some())
+    })
+}
+
+/// Whether the published FORWARD allow `published` admits every forwarded
+/// connection of the INPUT allow `input` to `port`: same family and
+/// protocol, the port, every source, and no FORWARD deny or reject before it
+/// that may match them.
+fn published_covers(
+    published: &PlanOperation,
+    input: &PlanOperation,
+    dnat: &VerifiedDnat,
+    operations: &[PlanOperation],
+) -> bool {
+    let port = dnat.host_port;
+    let (
+        PlanOperation::EnsureRule {
+            family,
+            protocol,
+            ports,
+            source_interfaces,
+            source_subnets,
+            priority,
+            ..
+        },
+        PlanOperation::EnsureRule {
+            family: input_family,
+            protocol: input_protocol,
+            source_interfaces: input_interfaces,
+            source_subnets: input_subnets,
+            ..
+        },
+    ) = (published, input)
+    else {
+        return false;
+    };
+    let interfaces = source_interfaces.is_empty()
+        || (!input_interfaces.is_empty()
+            && input_interfaces
+                .iter()
+                .all(|interface| source_interfaces.contains(interface)));
+    let subnets = if super::published_every_address(published) {
+        // Every address of the family but, on IPv4, the CGNAT range: what an
+        // allow of this host's ports keeps of it is warned about
+        // (`shared_remainder_warnings`), and an allow of nothing else is not
+        // served at all.
+        let shared = super::docker_star_excluded_sources();
+        *family != AddressFamily::Ipv4
+            || input_subnets.is_empty()
+            || !input_subnets.iter().all(|network| shared.contains(network))
+    } else {
+        source_subnets.is_empty()
+            || (!input_subnets.is_empty()
+                && input_subnets
+                    .iter()
+                    .all(|network| source_subnets.iter().any(|wider| wider.contains(network))))
+    };
+    let denied_first = operations.iter().any(|operation| {
+        matches!(operation, PlanOperation::EnsureRule {
+            path: PacketPath::Forward,
+            action: Action::Deny | Action::Reject,
+            family: deny_family,
+            protocol: deny_protocol,
+            priority: deny_priority,
+            ..
+        } if deny_family == family
+            && deny_protocol == protocol
+            && deny_priority <= priority)
+            && may_drop_forwarded(operation, input, dnat)
+    });
+    super::is_published_forward(published)
+        && family == input_family
+        && protocol == input_protocol
+        && super::port_in(ports, port)
+        && interfaces
+        && subnets
+        && !denied_first
+}
+
+/// Whether the FORWARD drop `deny` may match a connection of `input`'s
+/// sources that `dnat` translates. A drop of a publication matches the host
+/// port; any other the container's address and port.
+fn may_drop_forwarded(deny: &PlanOperation, input: &PlanOperation, dnat: &VerifiedDnat) -> bool {
+    let (
+        PlanOperation::EnsureRule {
+            ports,
+            host_port,
+            source_interfaces,
+            source_subnets,
+            destination_subnets,
+            ..
+        },
+        PlanOperation::EnsureRule {
+            source_interfaces: input_interfaces,
+            source_subnets: input_subnets,
+            ..
+        },
+    ) = (deny, input)
+    else {
+        return true;
+    };
+    let exact = |interfaces: &[InterfaceSelector]| {
+        !interfaces.is_empty()
+            && interfaces
+                .iter()
+                .all(|interface| matches!(interface, InterfaceSelector::Exact(_)))
+    };
+    let other_interfaces = exact(source_interfaces)
+        && exact(input_interfaces)
+        && input_interfaces
+            .iter()
+            .all(|interface| !source_interfaces.contains(interface));
+    let other_sources = !source_subnets.is_empty()
+        && !input_subnets.is_empty()
+        && !source_subnets.iter().any(|left| {
+            input_subnets
+                .iter()
+                .any(|right| left.contains(&right.network()) || right.contains(&left.network()))
+        });
+    let matches_traffic = match host_port {
+        Some(published) => *published == dnat.host_port,
+        None => {
+            super::port_in(ports, dnat.container_port)
+                && (destination_subnets.is_empty()
+                    || dnat.targets.iter().any(|target| {
+                        destination_subnets
+                            .iter()
+                            .any(|network| network.contains(target))
+                    }))
+        }
+    };
+    !other_interfaces && !other_sources && matches_traffic
+}
+
+/// An allow that is not a published FORWARD one. An INPUT allow to this host
+/// leaves Docker's translations of published ports to FORWARD where a
+/// published allow (or the exemption, for `docker:*`) admits them there.
+fn analyze_input_or_other(
+    operation: &PlanOperation,
+    path: PacketPath,
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
+) -> Vec<ConflictDiagnostic> {
+    let PlanOperation::EnsureRule {
+        source,
+        destination,
+        ..
+    } = operation
+    else {
+        return Vec::new();
+    };
+    let to_self = matches!(destination, crate::Selector::Host(id) if id == "self");
+    let mut excused = Vec::new();
+    let mut uncovered = BTreeSet::new();
+    if path == PacketPath::Input && (crate::is_host_published(destination) || to_self) {
+        for dnat in published_dnats(operation, ruleset) {
+            if crate::is_host_published(destination)
+                || crate::is_any_container(source)
+                || operations
+                    .iter()
+                    .any(|published| published_covers(published, operation, dnat, operations))
+            {
+                excused.push(dnat.clone());
+            } else {
+                uncovered.insert(dnat.host_port);
+            }
+        }
+    }
+    let mut findings = analyze_allow(operation, path, ruleset, own_labels, excused);
+    if !uncovered.is_empty() && !findings.is_empty() {
+        let ports = uncovered
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        // The rules that already publish one of them.
+        let publishing = operations
+            .iter()
+            .filter(|published| super::is_published_forward(published))
+            .filter_map(|published| match (published, operation) {
+                (
+                    PlanOperation::EnsureRule {
+                        rule_id,
+                        family,
+                        protocol,
+                        ports,
+                        ..
+                    },
+                    PlanOperation::EnsureRule {
+                        family: own_family,
+                        protocol: own_protocol,
+                        ..
+                    },
+                ) if family == own_family
+                    && protocol == own_protocol
+                    && uncovered.iter().any(|&port| super::port_in(ports, port)) =>
+                {
+                    Some(rule_id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        for finding in &mut findings {
+            finding.notes.push(if publishing.is_empty() {
+                format!(
+                    "Docker publishes port(s) {ports}: a rule with destination = \"host:published\", these ports (or port_scope = \"any\") and the same source admits their containers"
+                )
+            } else {
+                format!(
+                    "Docker publishes port(s) {ports}, and rule {publishing} does not admit all of this rule's sources to them (or a deny comes before it): add a host:published rule for the rest"
+                )
+            });
+        }
+    }
+    findings
+}
+
+/// The input interfaces ManyFW's own FORWARD ingress exemption of `family`
+/// accepts by Docker's bridge names and name form.
+fn container_ingress(operations: &[PlanOperation], family: AddressFamily) -> BTreeSet<String> {
+    operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::ForwardIngressExemption {
+                family: exempted,
+                interfaces,
+                docker_bridges: true,
+                ..
+            } if *exempted == family => Some(interfaces),
+            _ => None,
+        })
+        .flat_map(|interfaces| {
+            interfaces
+                .iter()
+                .cloned()
+                .chain(super::DOCKER_BRIDGE_PATTERNS.map(str::to_owned))
+        })
+        .collect()
+}
+
+/// A `host:published` FORWARD allow: no translation but Docker's may hand it
+/// a connection, and each published container's forwarded connection is
+/// followed as a `docker:` allow's would be.
+fn analyze_published_forward(
+    operation: &PlanOperation,
+    path: PacketPath,
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
+) -> Vec<ConflictDiagnostic> {
+    let Some(allow) = Allow::from_operation(operation) else {
+        return Vec::new();
+    };
+    let dnats = published_dnats(operation, ruleset)
+        .cloned()
+        .collect::<Vec<_>>();
+    let family = allow.family;
+    let mut findings = Vec::new();
+    let mut sweep = allow.clone();
+    sweep.bypass = true;
+    sweep.published_sweep = true;
+    sweep.excuses_publications = true;
+    sweep.verified_dnat = dnats.clone();
+    sweep.initial.daddr = not_loopback(family, &[any_network(family)]);
+    sweep.initial.dtype = TYPE_ALL;
+    sweep.initial.ct = ct_bit(ConntrackState::New);
+    let (swept, exhausted) = walk_before_decision(&sweep, ruleset, own_labels);
+    findings.extend(swept);
+    if exhausted {
+        findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            subject: ConflictSubject::Other,
+            code: "foreign_translation_published".into(),
+            detail: format!(
+                "allow rule {} may conflict with foreign PREROUTING rules: the analysis exceeded its bound, so another translation of a published port cannot be ruled out",
+                allow.rule_id
+            ),
+        });
+    }
+    let local = ruleset
+        .local_sources
+        .as_ref()
+        .and_then(|sources| sources.of(family).ok())
+        .filter(|addresses| !addresses.is_empty());
+    // An allow naming no input interface is followed from outside the
+    // container bridges: what arrives from one is accepted by the exemption,
+    // so what Docker drops there (an internal network's way out, isolation
+    // between networks) is no part of what this allow opens.
+    let containers = if allow.initial.iif == NameSet::AllExcept(BTreeSet::new()) {
+        container_ingress(operations, family)
+    } else {
+        BTreeSet::new()
+    };
+    let mut probed = BTreeSet::new();
+    for dnat in &dnats {
+        // A loopback-only publication stays closed to remote sources.
+        if dnat
+            .host_address
+            .is_some_and(|address| address.is_loopback())
+        {
+            continue;
+        }
+        if !probed.insert((
+            dnat.host_address,
+            dnat.host_port,
+            dnat.targets.clone(),
+            dnat.container_port,
+        )) {
+            continue;
+        }
+        let mut probe = allow.clone();
+        probe.initial.daddr = match (dnat.host_address, &local) {
+            (Some(address), _) => vec![ipnet::IpNet::from(address)],
+            (None, Some(addresses)) => normalize_networks(addresses.clone()),
+            (None, None) => vec![any_network(family)],
+        };
+        probe.initial.ports = vec![(dnat.host_port, dnat.host_port)];
+        probe.initial.dtype = TYPE_LOCAL;
+        // Traffic arriving on an interface the DNAT excludes is not
+        // translated.
+        let excluded = NameSet::AllExcept(
+            dnat.excluded_ingress
+                .iter()
+                .chain(&containers)
+                .cloned()
+                .collect(),
+        );
+        let Some(iif) = probe.initial.iif.intersection(&excluded) else {
+            continue;
+        };
+        probe.initial.iif = iif;
+        let oif = dnat.bridge.as_ref().map_or_else(
+            || NameSet::AllExcept(BTreeSet::new()),
+            |bridge| NameSet::Only(BTreeSet::from([bridge.clone()])),
+        );
+        probe.translated = Some(Class {
+            daddr: normalize_networks(
+                dnat.targets
+                    .iter()
+                    .map(|target| ipnet::IpNet::from(*target))
+                    .collect(),
+            ),
+            ports: vec![(dnat.container_port, dnat.container_port)],
+            dtype: TYPE_ALL & !TYPE_LOCAL,
+            oif,
+            ..probe.initial.clone()
+        });
+        probe.expected_dnat = Some((dnat.targets.clone(), dnat.container_port));
+        probe.verified_dnat = vec![dnat.clone()];
+        findings.extend(walk_allow(&probe, path, ruleset, own_labels));
+    }
+    findings.sort_by(|left, right| (&left.code, &left.detail).cmp(&(&right.code, &right.detail)));
+    findings.dedup_by(|left, right| left.code == right.code && left.detail == right.detail);
+    findings
+}
+
 pub(super) fn analyze_allows(
     operations: &[PlanOperation],
     ruleset: &ForeignRuleset,
@@ -4590,9 +5149,26 @@ pub(super) fn analyze_allows(
                 action: Action::Allow,
                 path,
                 ..
-            } => Some(analyze_allow(operation, *path, &ruleset, &own_labels)),
+            } if super::is_published_forward(operation) => Some(analyze_published_forward(
+                operation,
+                *path,
+                operations,
+                &ruleset,
+                &own_labels,
+            )),
+            PlanOperation::EnsureRule {
+                action: Action::Allow,
+                path,
+                ..
+            } => Some(analyze_input_or_other(
+                operation,
+                *path,
+                operations,
+                &ruleset,
+                &own_labels,
+            )),
             PlanOperation::EnsureTranslationAccept { nat_id, path, .. } => Some(
-                analyze_allow(operation, *path, &ruleset, &own_labels)
+                analyze_allow(operation, *path, &ruleset, &own_labels, Vec::new())
                     .into_iter()
                     .map(|mut finding| {
                         finding.detail = finding.detail.replacen(

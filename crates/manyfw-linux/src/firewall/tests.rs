@@ -7,6 +7,7 @@ fn native_nft_dnat_fixture() -> (
     std::collections::BTreeSet<String>,
 ) {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -352,6 +353,7 @@ fn native_nft_dnat_rejects_same_named_cross_family_chain() {
 #[test]
 fn native_ipv6_dnat_source_exclusion_must_not_overlap_planned_sources() {
     let mut mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("2001:db8:51::1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -413,6 +415,7 @@ fn iptables_dnat_fixture() -> (
     std::collections::BTreeSet<String>,
 ) {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -676,6 +679,7 @@ fn iptables_nft_dnat_verification_rejects_inactive_or_shadowed_docker_jump() {
 #[test]
 fn iptables_nft_ipv6_dnat_target_is_parsed_without_address_ambiguity() {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("2001:db8:51::1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -706,6 +710,7 @@ fn iptables_nft_ipv6_dnat_target_is_parsed_without_address_ambiguity() {
 #[test]
 fn live_dnat_verifier_uses_read_only_adapter_and_falls_back_to_iptables_save() {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -740,6 +745,7 @@ fn live_dnat_verifier_uses_read_only_adapter_and_falls_back_to_iptables_save() {
 #[test]
 fn live_dnat_verifier_rejects_a_partial_multi_target_mapping() {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -822,6 +828,7 @@ fn live_dnat_verifier_refuses_mixed_nat_even_if_either_backend_matches() {
 #[test]
 fn native_dnat_ingress_predicate_requires_a_matching_non_loopback_host_interface() {
     let mapping = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -2182,6 +2189,7 @@ COMMIT\n*filter\n:FORWARD ACCEPT [0:0]\n-A FORWARD -j nfqueue --queue-num 1\n-A 
 
 fn translation_mapping() -> DockerNatMapping {
     DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
         protocol: TransportProtocol::Tcp,
@@ -2466,6 +2474,7 @@ fn ipv6_extension_headers_never_prove_another_transport() {
     // `ip6 nexthdr` names the first header after IPv6: a hop-by-hop or
     // fragment header can sit in front of TCP, so it never excludes.
     let ipv6 = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("2001:db8:51::1".parse().unwrap()),
         targets: vec!["fd00:51:1::2".parse().unwrap()],
         ..translation_mapping()
@@ -2579,6 +2588,7 @@ fn nat_targets_need_brackets_for_an_ipv6_port() {
     }
     // So an unbracketed IPv6 target is never the mapping's own target.
     let ipv6 = DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("2001:db8:51::1".parse().unwrap()),
         targets: vec!["fd00:51:1::2".parse().unwrap()],
         container_port: 1,
@@ -2633,6 +2643,7 @@ fn own_target_exemption_accepts_the_fields_the_verifier_accepts() {
         container_port: 8080,
         local_only: false,
         excluded_ingress: Vec::new(),
+        bridge: None,
     };
     assert!(
         nft_translation_conflicts(
@@ -3014,6 +3025,7 @@ mod local_destination_proof {
 
     fn wildcard() -> DockerNatMapping {
         DockerNatMapping {
+            link_local_to_input: false,
             host_address: None,
             host_port: 18080,
             protocol: TransportProtocol::Tcp,
@@ -3113,6 +3125,7 @@ mod local_destination_proof {
             .unwrap()
             .insert(0, serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"198.18.51.1"}}));
         let mapping = DockerNatMapping {
+            link_local_to_input: false,
             host_address: Some("198.18.51.1".parse().unwrap()),
             ..wildcard()
         };
@@ -3348,6 +3361,7 @@ mod single_capture {
     #[test]
     fn a_failed_legacy_table_read_is_replayed_as_a_failure() {
         let mapping = DockerNatMapping {
+            link_local_to_input: false,
             host_address: Some("198.18.51.1".parse().unwrap()),
             host_port: 18080,
             protocol: TransportProtocol::Tcp,
@@ -3659,6 +3673,7 @@ mod single_capture {
             captured!("docker-iptables-published-addresses.json"),
         );
         let mapping = DockerNatMapping {
+            link_local_to_input: false,
             host_address: None,
             host_port: 18081,
             protocol: TransportProtocol::Tcp,
@@ -3745,6 +3760,7 @@ mod single_capture {
             br#"[{"type":"local","dst":"198.18.51.1"}]"#.to_vec(),
         );
         let mapping = DockerNatMapping {
+            link_local_to_input: false,
             host_address: Some("198.18.51.1".parse().unwrap()),
             host_port: 18080,
             protocol: TransportProtocol::Tcp,
@@ -3927,6 +3943,7 @@ mod wildcard_allow {
     /// its bridge, a drop none.
     fn wildcard(own_bridge: Option<&str>) -> DockerNatMapping {
         DockerNatMapping {
+            link_local_to_input: false,
             host_address: None,
             host_port: 18081,
             protocol: TransportProtocol::Tcp,
@@ -5448,5 +5465,85 @@ mod tailscale_marks_and_interface_patterns {
                 "{unread}: {items:?}"
             );
         }
+    }
+}
+
+/// A host without iptables, for Docker's native nftables backend: proven
+/// absence is an empty nat dump, so its translations are still read, in a
+/// capture too.
+#[test]
+fn a_host_without_iptables_reads_dockers_native_translations() {
+    let (mapping, listing, _) = native_nft_dnat_fixture();
+    let runner = NoIptablesRunner {
+        listing: Box::leak(listing.to_string().into_boxed_str()),
+        ..NoIptablesRunner::alpine()
+    };
+    for scope in [
+        CaptureScope {
+            nat: true,
+            observation: false,
+        },
+        CaptureScope {
+            nat: true,
+            observation: true,
+        },
+    ] {
+        let captured = capture_firewall_with(&runner, scope).unwrap();
+        let candidates = docker_dnat_candidates(&captured).unwrap();
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.host_port == mapping.host_port),
+            "{candidates:?}"
+        );
+        assert_eq!(nat_dump(&captured, "iptables-save").unwrap(), "");
+    }
+}
+
+/// Any other failure to read a nat dump stays a failure: absence is proven or
+/// it is not.
+#[test]
+fn an_unproven_absence_of_iptables_is_no_empty_nat_dump() {
+    let failures = [
+        NoIptablesRunner {
+            tools_absent: false,
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            legacy: Ok(Some(vec!["nat".into()])),
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            legacy: Err(FirewallObservationError::PermissionDenied),
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            v4: FirewallObservationError::PermissionDenied,
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            v6: FirewallObservationError::Failed {
+                program: "ip6tables-save",
+                code: Some(1),
+            },
+            ..NoIptablesRunner::alpine()
+        },
+        NoIptablesRunner {
+            listing: r#"{"nftables":[{"rule":{"expr":[{"xt":{"type":"match"}}]}}]}"#,
+            ..NoIptablesRunner::alpine()
+        },
+    ];
+    for runner in failures {
+        let captured = capture_firewall_with(
+            &runner,
+            CaptureScope {
+                nat: true,
+                observation: false,
+            },
+        )
+        .unwrap();
+        assert!(nat_dump(&runner, "iptables-save").is_err());
+        assert!(nat_dump(&captured, "iptables-save").is_err());
+        assert!(docker_dnat_candidates(&captured).is_err());
     }
 }

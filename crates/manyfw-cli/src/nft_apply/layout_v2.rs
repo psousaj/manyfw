@@ -570,6 +570,28 @@ fn exemption_expression(family: AddressFamily, interfaces: &[String]) -> Value {
     ])
 }
 
+/// The exemption of the bridges Docker names otherwise: links of kind
+/// `bridge` only.
+fn named_bridge_exemption_expression(family: AddressFamily, bridges: &[String]) -> Value {
+    let mut expression = exemption_expression(family, bridges);
+    if let Some(statements) = expression.as_array_mut() {
+        statements.insert(2, super::bridge_kind_match());
+    }
+    expression
+}
+
+/// The exemption of one Docker bridge name pattern: links of kind `bridge`
+/// only.
+fn pattern_exemption_expression(family: AddressFamily, pattern: &str) -> Value {
+    let [name, kind] = super::bridge_pattern_matches(pattern);
+    json!([
+        {"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":family_name(family)}},
+        name,
+        kind,
+        {"accept":null}
+    ])
+}
+
 /// The exemption as emitted or listed: its interface set compared as a set.
 pub(super) fn verified_exemption_expression(actual: &Value, expected: &Value) -> bool {
     let (Some(actual), Some(expected)) = (actual.as_array(), expected.as_array()) else {
@@ -588,10 +610,10 @@ pub(super) fn verified_exemption_expression(actual: &Value, expected: &Value) ->
         let set = listed.iter().cloned().collect::<BTreeSet<_>>();
         (set.len() == listed.len()).then_some(set)
     };
-    actual.len() == 3
-        && expected.len() == 3
+    actual.len() >= 3
+        && expected.len() == actual.len()
         && actual[0] == expected[0]
-        && actual[2] == expected[2]
+        && actual[2..] == expected[2..]
         && actual[1]["match"]["op"] == "=="
         && actual[1]["match"]["left"] == expected[1]["match"]["left"]
         && actual[1]["match"]
@@ -687,11 +709,38 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
                 }
             }
             PlanOperation::ForwardIngressExemption {
-                family, interfaces, ..
-            } => exemptions.push((
-                operation_comment(EXEMPTION_PREFIX, operation),
-                exemption_expression(*family, interfaces),
-            )),
+                family,
+                interfaces,
+                docker_bridges,
+                ..
+            } => {
+                let comment = operation_comment(EXEMPTION_PREFIX, operation);
+                if *docker_bridges {
+                    // `lo` is no bridge; Docker's named ones are.
+                    let (loopback, bridges): (Vec<_>, Vec<_>) =
+                        interfaces.iter().cloned().partition(|name| name == "lo");
+                    if !loopback.is_empty() {
+                        exemptions
+                            .push((comment.clone(), exemption_expression(*family, &loopback)));
+                    }
+                    exemptions.push((
+                        comment.clone(),
+                        named_bridge_exemption_expression(*family, &bridges),
+                    ));
+                    exemptions.extend(
+                        manyfw_core::backend::DOCKER_BRIDGE_PATTERNS
+                            .into_iter()
+                            .map(|pattern| {
+                                (
+                                    comment.clone(),
+                                    pattern_exemption_expression(*family, pattern),
+                                )
+                            }),
+                    );
+                } else {
+                    exemptions.push((comment, exemption_expression(*family, interfaces)));
+                }
+            }
             PlanOperation::SetManagedDefault {
                 action: Action::Reject,
                 ..
@@ -1140,20 +1189,29 @@ pub(super) fn validate_structure(
                 interfaces,
                 managed_resource,
                 bridge_links,
+                docker_bridges,
             } => {
-                // Every exempted name but `lo` is a correlated bridge link.
+                // Bridges admitted by name form bind no link; otherwise every
+                // exempted name but `lo` is a correlated bridge link.
                 let bridges = interfaces
                     .iter()
                     .filter(|name| name.as_str() != "lo")
                     .collect::<BTreeSet<_>>();
-                if bridges
-                    != bridge_links
-                        .iter()
-                        .map(|link| &link.name)
-                        .collect::<BTreeSet<_>>()
-                    || bridge_links.len() != bridges.len()
-                    || bridge_links.iter().any(|link| link.ifindex == 0)
-                {
+                let bound = if *docker_bridges {
+                    bridge_links.is_empty()
+                        && interfaces
+                            .iter()
+                            .any(|name| name == manyfw_core::backend::DEFAULT_DOCKER_BRIDGE)
+                } else {
+                    bridges
+                        == bridge_links
+                            .iter()
+                            .map(|link| &link.name)
+                            .collect::<BTreeSet<_>>()
+                        && bridge_links.len() == bridges.len()
+                        && bridge_links.iter().all(|link| link.ifindex != 0)
+                };
+                if !bound {
                     return Err(unsupported());
                 }
                 if interfaces.is_empty()
@@ -1200,17 +1258,27 @@ pub(super) fn validate_structure(
                     // A `docker:` source (#65 stage 5): an allow on INPUT or
                     // FORWARD carrying its well-formed set, matched with its
                     // planned bridges and subnets.
+                    (source, PacketPath::Input) if manyfw_core::is_any_container(source) => {
+                        source_subnets.is_empty()
+                            && *action == Action::Allow
+                            && super::docker_ingress_names(source_interfaces).is_ok()
+                    }
+                    (source, _) if manyfw_core::is_any_container(source) => false,
                     (Selector::Docker(_), PacketPath::Input | PacketPath::Forward) => {
                         manyfw_core::backend::docker_source_shape_violation(typed).is_none()
                     }
                     (Selector::Any, _) => source_subnets.is_empty() && source_interfaces.is_empty(),
+                    // A `/0` `host:published` source has no source match.
                     (Selector::Cidr(_) | Selector::Zone(_), _) => {
-                        !source_subnets.is_empty() || !source_interfaces.is_empty()
+                        !source_subnets.is_empty()
+                            || !source_interfaces.is_empty()
+                            || manyfw_core::is_host_published(destination)
                     }
                     _ => false,
                 };
                 let common = source_ok
-                    && exact_interfaces(source_interfaces)
+                    && (manyfw_core::is_any_container(source)
+                        || exact_interfaces(source_interfaces))
                     && exact_interfaces(destination_interfaces)
                     && source_subnets
                         .iter()
@@ -1224,7 +1292,27 @@ pub(super) fn validate_structure(
                     && valid_protocol_ports(*protocol, ports, *family);
                 let network_destination =
                     matches!(destination, Selector::Cidr(_) | Selector::Zone(_));
+                let published = manyfw_core::is_host_published(destination);
                 let shape = match path {
+                    // `host:published`: a tcp/udp allow of host ports, on
+                    // INPUT and FORWARD, matching no publication.
+                    path if published => {
+                        *path != PacketPath::Output
+                            && *action == Action::Allow
+                            && matches!(protocol, Protocol::Tcp | Protocol::Udp)
+                            && destination_subnets.is_empty()
+                            && destination_interfaces.is_empty()
+                            && excluded_source_interfaces.is_empty()
+                            && host_address.is_none()
+                            && host_port.is_none()
+                            && container_port.is_none()
+                            && !requires_conntrack
+                            && publication.is_none()
+                            && container_targets.is_empty()
+                            && (!source_subnets.is_empty()
+                                || !source_interfaces.is_empty()
+                                || manyfw_core::listed_ports_only(ports))
+                    }
                     // ADR-0007 4.4 and 4.3 (#65 stage 3): `any` matches no
                     // destination; `cidr:` its networks; a zone its networks
                     // or output interfaces (or both). A `docker:`

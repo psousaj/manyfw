@@ -53,6 +53,8 @@ pub struct ProbeScope {
     /// The `docker:` source sets, their set-narrowed rules and element
     /// creates (#65 stage 5).
     pub docker_sources: bool,
+    /// The `host:published` and `docker:*` INPUT accepts.
+    pub published: bool,
 }
 
 /// The result of one `nft` invocation.
@@ -138,6 +140,9 @@ pub fn probe_batch(probe_table: &str, scope: ProbeScope) -> serde_json::Value {
     }
     if scope.docker_sources {
         commands.extend(docker_source_capability_rules(probe_table));
+    }
+    if scope.published {
+        commands.extend(published_capability_rules(probe_table));
     }
     probe
 }
@@ -527,10 +532,69 @@ pub fn v2_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
             {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": {"set": ["docker0", "lo"]}}},
             {"accept": null}
         ])),
+        // A Docker bridge name pattern of the v2 ingress exemption.
+        rule(serde_json::json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "br-0*"}},
+            {"match": {"op": "==", "left": {"meta": {"key": "iifkind"}}, "right": "bridge"}},
+            {"accept": null}
+        ])),
         rule(serde_json::json!([
             {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
             {"drop": null}
         ])),
+    ]
+}
+
+/// The `host:published` and `docker:*` accepts, as Apply writes them: the
+/// local-destination route type and the loopback exclusions on INPUT and by
+/// the original destination on FORWARD, and the CGNAT source exclusion
+/// beside a bridge pattern.
+pub fn published_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
+    let rule = |chain: &str, expr: serde_json::Value| {
+        serde_json::json!({"add": {"rule": {
+            "family": "inet", "table": probe_table, "chain": chain, "expr": expr
+        }}})
+    };
+    vec![
+        rule(
+            "input",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}},
+                {"match": {"op": "==", "left": {"fib": {"result": "type", "flags": ["daddr"]}}, "right": "local"}},
+                {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "127.0.0.0", "len": 8}}}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [8201, {"range": [9000, 9010]}]}}},
+                {"accept": null}
+            ]),
+        ),
+        rule(
+            "input",
+            serde_json::json!([
+                {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "100.64.0.0", "len": 10}}}},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "br-0*"}},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifkind"}}, "right": "bridge"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                {"accept": null}
+            ]),
+        ),
+        rule(
+            "forward",
+            serde_json::json!([
+                {"match": {"op": "!=", "left": {"ct": {"dir": "original", "key": "ip daddr"}}, "right": {"prefix": {"addr": "127.0.0.0", "len": 8}}}},
+                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                {"match": {"op": "==", "left": {"ct": {"dir": "original", "key": "proto-dst"}}, "right": {"set": [8201, {"range": [9000, 9010]}]}}},
+                {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}},
+                {"accept": null}
+            ]),
+        ),
+        rule(
+            "forward",
+            serde_json::json!([
+                {"match": {"op": "!=", "left": {"ct": {"dir": "original", "key": "ip6 daddr"}}, "right": "::1"}},
+                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                {"accept": null}
+            ]),
+        ),
     ]
 }
 
@@ -787,6 +851,7 @@ mod tests {
             output: true,
             nat: true,
             docker_sources: true,
+            published: true,
         }
     }
 
@@ -1147,6 +1212,17 @@ mod tests {
             r#""snat":{"addr":"198.18.51.1","family":"ip"}"#,
             r#""fib":{"flags":["daddr"],"result":"type"}"#,
             r#""right":"dnat""#,
+        ] {
+            assert!(serialized.contains(construct), "{construct}");
+        }
+        let serialized =
+            serde_json::to_string(&published_capability_rules("manyfw_probe_65")).unwrap();
+        for construct in [
+            r#""fib":{"flags":["daddr"],"result":"type"}"#,
+            r#""key":"iifkind""#,
+            r#""right":"br-0*""#,
+            r#""key":"ip daddr""#,
+            r#""key":"ip6 daddr""#,
         ] {
             assert!(serialized.contains(construct), "{construct}");
         }

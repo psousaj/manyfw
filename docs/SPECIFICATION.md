@@ -134,6 +134,10 @@ The valid positions are:
 | `host:` | no | yes | yes (traffic from the host itself) | yes |
 | `any` | no (not a selector) | no | yes | only with a `host:` source |
 
+Schema v2 also has two selectors that name no particular thing:
+`host:published` (a destination) and `docker:*` (a source); see
+[published ports and Docker lifecycle](#published-ports-and-docker-lifecycle-hostpublished-docker).
+
 Position errors identify the selector, its position, and the allowed types.
 Schema v2 also refuses a `host:` source with a `host:` destination
 (local-to-local traffic) and a `docker:` source with a `docker:` destination
@@ -338,9 +342,10 @@ construct. Differences from v1:
 - **Selectors and positions.** See the [selector table](#selectors). `any` is
   written bare (`source = "any"`); every other selector keeps its prefix, and a
   bare word other than `any` is `InvalidSelector`.
-- **Host ids.** `host:self` (any address of this host) and
-  `host:local-address:<ip>` (one observed local address) are the only host ids
-  v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address (not
+- **Host ids.** `host:self` (any address of this host),
+  `host:local-address:<ip>` (one observed local address), and, as a
+  destination only, `host:published` (host ports, whoever serves them) are the
+  only host ids v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address (not
 unspecified, multicast, or the limited broadcast `255.255.255.255`; the
 planner applies the same test to a v2 planner input) and is
   stored in canonical form (`2001:DB8::1` becomes `2001:db8::1`); anything
@@ -349,7 +354,8 @@ planner applies the same test to a v2 planner input) and is
   accepted and planned as before.
 - **`docker:` source.** Only `action = "allow"`: a `deny` or `reject` is
   `InvalidAction`, because a new container address would escape it
-  (ADR-0007 4.6).
+  (ADR-0007 4.6). `docker:*` is any container of this host, matched by the
+  bridge it arrives from instead of its address.
 - **CIDR families.** An `icmp` rule refuses an IPv6 CIDR and an `icmpv6` rule
   an IPv4 CIDR in the destination too, and a rule whose source and
   destination CIDRs are different families is `InvalidCidr`.
@@ -439,6 +445,8 @@ publication, or a container target.
 | --- | --- | --- | --- |
 | `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication; a drop also on INPUT for the identity's host-network containers (an allow to those is refused) | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, unless they provably cannot be delivered to this host |
 | `host:` (stage 3) | refused (local to local) | refused in stage 3 (see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)) | OUTPUT; an `any` destination too |
+| `zone:`, `cidr:`, `any`, `docker:*` to `host:published` (allow only) | INPUT, and FORWARD for DNAT'd connections (`docker:*`: INPUT only); see [published ports](#published-ports-and-docker-lifecycle-hostpublished-docker) | | |
+| `docker:*` to `host:self` (allow only) | INPUT, from Docker bridges by name form | | |
 | `docker:` (stage 5, allow only) | INPUT | refused (container-to-container, out of scope) | FORWARD (container egress), plus INPUT unless the destination provably cannot be delivered to this host; see [`docker:` sources](#docker-sources-adr-0007-46-65-stage-5) |
 
 - **Families.** A rule matches the families its protocol (ICMP is IPv4,
@@ -525,7 +533,14 @@ publication, or a container target.
   allow's own (verified by name and ifindex) and another interface still
   reaches the publication, and the allow excludes the same interface
   (`meta iifname != <bridge>`), so `docker run -p 8080:80` is allowable in
-  both Docker modes. An allow whose source interfaces are all excluded is
+  both Docker modes. Docker's IPv6 DNAT also skips link-local sources
+  (`! -s fe80::/10`, `ip6 saddr != fe80::/10`). For `host:published` and
+  `docker:*` that one exclusion is verified: such a source is not translated,
+  reaches INPUT at the host port, and the INPUT half of the rule decides. A
+  `docker:` allow or drop has no INPUT half, so its IPv6 DNAT is verified only
+  when its source subnets exclude `fe80::/10` (`any` and a zone of interfaces
+  only do not). Any other source exclusion must be disjoint from the source
+  subnets. An allow whose source interfaces are all excluded is
   refused, and a live DNAT excluding other interfaces than the reviewed
   allow is drift (`docs/specs/nftables-by-default.md`, decision 14). A
   FORWARD drop passes no bridge: a wildcard publication stays unverified for
@@ -621,10 +636,20 @@ this network namespace: exactly one link of that name, of kind `bridge`
 (rtnetlink `IFLA_INFO_KIND`), holding each of the network's IPAM gateways
 with that subnet's prefix length. A network that reports no gateway, an
 unresolved bridge, or a missing, non-bridge, or non-correlating link blocks
-the forward default. Each exemption records the correlated links (`name`,
-`ifindex`, the `bridge_links` of the operation). Only a host where Docker is
-unavailable and no interface looks like a Docker bridge (`docker0`, `br-`
-and 12 hex digits) exempts `lo` alone. The exemption follows the rules
+the forward default. With the networks observed, the exemption admits `lo`,
+`docker0` and every custom bridge name Docker lists, and every link whose name
+matches one of `br-0*` to `br-f*`, each of the bridge forms only for links of
+kind `bridge` (`meta iifkind bridge`), and binds no link index, so a network created,
+removed, or recreated later is covered (owner decision, 2026-12-30). That
+form is wider than the names Docker writes (`br-` and 12 hex digits): any
+bridge named `br-` and one lowercase hexadecimal digit matches (`br-ex`,
+`br-cam`). Planning refuses a link of that form that is neither a Docker
+network's bridge nor named `br-` and 12 hex digits, and any admitted link
+that carries a main-table default route; `forward-check` reports either as
+drift. A link of that exact name is trusted (only root creates one). Only a
+host where Docker is unavailable and no interface looks like a Docker bridge
+(`docker0`, `br-` and 12 hex digits) exempts `lo` alone. The exemption
+follows the rules
 (ADR-0007 4.5 interpretation): a rule can still restrict container traffic
 routed off its bridge, and the default never applies to it. Traffic between
 containers on one bridge crosses the IP hooks only with bridge netfilter on
@@ -641,7 +666,8 @@ The plan lists every observed Docker publication a v2 deny default closes
 port, container port, the allow rules that reopen it for their sources, and
 its `coverage`; absent without a FORWARD default), by the effective
 first-match FORWARD rules: a rule covers a publication when it is a
-`docker:` rule for it, or a `cidr:`/`zone:` rule whose networks hold its
+`host:published` rule whose ports admit its host port (never a publication on
+loopback), a `docker:` rule for it, or a `cidr:`/`zone:` rule whose networks hold its
 translated container address, whose ports admit its container port, and
 whose output interfaces (if any) include its bridge, address and bridge
 taken from the same network attachment (a container on several networks
@@ -716,7 +742,14 @@ neither). Apply and `apply --dry-run`:
   reads one consistent capture: the nftables listing, the legacy state, and
   the iptables-nft frontend dumps, each read once and replayed for every
   consumer (a failed read replays as that failure, never as an empty
-  state: a denied legacy table-name read leaves the legacy state unknown);
+  state: a denied legacy table-name read leaves the legacy state unknown).
+  A host proven to have no iptables at all (neither save command starts, no
+  distribution directory holds a frontend, no legacy table is active, and the
+  listing holds no xtables expression) has no rule in a nat dump: an empty
+  one, so Docker's native nftables mode needs no iptables. Every other failure
+  to read a dump stops `plan --observe`, `apply`, `forward-check`, and the
+  boot restore alike, as does a host where only one of the two save commands
+  is missing;
   the listing is read again last and must be unchanged (counters aside).
   The nat dump every consumer reads is the `*nat` section of the one
   `iptables-save -c` read of each family; it is read again at the end of
@@ -743,11 +776,13 @@ neither). Apply and `apply --dry-run`:
 
 `forward-check` verifies the same bindings on a confirmed plan (exempted
 links, allow bridges and targets, the INPUT derivation on live routes, the
-publications; not yet a NAT entry's live target delivery and forwarding,
+publications, the container ingress form, and the targets and conflicts of
+`host:published` ports; not yet a NAT entry's live target delivery and forwarding,
 which Apply checks, and which `status` reports under `conflicts`) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v12`;
-`chains-v2` was the stage-2 build before its audit, `chains-v3` the build
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v13`;
+`chains-v12` was the build before `host:published`, `docker:*`, and the
+bridge-name exemption, `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
 before a v2 allow could exclude its DNAT's ingress bridge, `chains-v4` the
 build before the output chain (#65 stage 3), `chains-v5` the build
 before the nat chains (#65 stage 4), `chains-v6` the stage-4 build
@@ -755,6 +790,198 @@ before its audit, and `chains-v7` the build before the `docker:` source
 sets (#65 stage 5), whose records this build does not recover
 automatically);
 upgrades stay quiescent.
+
+### Published ports and Docker lifecycle (`host:published`, `docker:*`)
+
+**Principle (owner requirement, 2026-12-30).** With a policy that states
+intent by zone, no ordinary Docker lifecycle event needs a policy edit, a
+plan, an Apply, or a confirm, and none makes `status`, `forward-check`, or the
+boot restore report drift, a conflict, or a refusal: a new container, a new
+service on a new published port, a redeploy or rename, a new container
+address, a network created, removed, or recreated, a Docker restart, a
+reboot. Only a change that breaks or widens the policy is reported.
+
+`forward-check`, `status`, `apply`, and `apply --dry-run` read Docker, the
+links, and the firewall one after another, so a redeploy between those reads
+can look like a change: a check that does not pass is read once more, whole,
+and the second result is the one reported. `docker pause` changes nothing: a
+paused container still serves its published ports.
+
+A drop or reject that another manager adds to traffic a `host:published` rule
+allows (a fail2ban ban in `DOCKER-USER`) only refuses more. As the boot
+restore does, `forward-check` names it and reports no drift; `status`
+`conflicts` reports it and the next Apply refuses it, as for any allow. A
+policy with `[[nat]]` has no such exception.
+
+```toml
+[[rules]]
+id = "tailnet-published"
+source = "zone:tailnet"
+destination = "host:published"
+protocol = "tcp"
+port_scope = "any"
+action = "allow"
+priority = 20
+
+[[rules]]
+id = "containers-ssh"
+source = "docker:*"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "allow"
+priority = 30
+```
+
+**`host:published`** admits the source to HOST ports, whoever serves them: a
+container behind Docker's DNAT, docker-proxy, or a host program (when no
+container publishes the port, or for a connection Docker does not translate).
+It is an allow of `tcp` or `udp`, in a destination only, with exact ports,
+ranges, or `port_scope = "any"` (every port; `ports` and `[[nat]]` refuse it).
+Sources are `zone:`, `cidr:`, `any`, or `docker:*`; `docker:<id>` and `host:`
+are refused, and so is an interface pattern. A zone with subnets covers only
+their families.
+
+**A deny before a published allow.** A published port is reached through
+FORWARD, where only the container's address and port are seen. So a deny of
+the same protocol and ports with equal or earlier priority does not stop it
+when it names this host:
+
+- to `host:self` or `host:local-address:`, it is refused unless the two
+  sources provably cannot overlap;
+- to a `cidr:` or a `zone:` with subnets, `check` warns, and planning refuses
+  it unless the sources cannot overlap or the destination holds no
+  non-loopback address of this host (unknown addresses may be any).
+
+Give the allow the higher precedence, narrow the deny, or deny the container
+(`destination = "docker:<id>"`). An address this host gains later inside such
+a destination is drift in `forward-check`. A rule's destination is required,
+and `any` is not one, so no deny names every destination.
+
+**Sources open to the internet** (owner decision, 2026-12-30). A source is
+public when it is `any`; a `cidr:`, or a zone with subnets only, that holds an
+address outside private space; or a zone whose interface has a main-table
+default route (below; another table, such as a Tailscale exit node's, does not
+count) or whose uplink cannot be told because the routes are not completely
+observed, unless its subnets are all private. A zone of another interface is
+private, whatever its subnets. Private space is RFC 1918, `100.64.0.0/10`,
+`169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, and `::1`;
+documentation and other special ranges count as public.
+
+A **default route**, here and for the container-bridge checks above, is a
+unicast route of the main table that is a `/0` or is shorter than `/8` (IPv4)
+or `/16` (IPv6), as a VPN's `0.0.0.0/1` and `128.0.0.0/1` or a provider's
+`2000::/3` are, unless it lies wholly in private space. Routes of other tables
+(policy routing) are not counted: an uplink reached only through them is not
+detected.
+
+```toml
+[[rules]]
+id = "public-web"
+source = "any"
+destination = "host:published"
+protocol = "tcp"
+ports = [80, 443]
+action = "allow"
+priority = 10
+```
+
+A public source takes **individually listed ports only**: `port_scope = "any"`
+and ranges (`"80-81"`; adjacent listed ports are not a range) are refused. The
+plan and Apply warn, naming the ports: they are "reachable from the internet,
+whoever serves them now or later". The accepted risk: a container that later
+publishes one of them, or a host program that listens on it, is public. A
+public `cidr:` or zone can also be spoofed on any uplink it does not exclude.
+A source that names no narrower address (`any`, `/0`, or a public zone of
+interfaces alone) does not admit IPv4 sources in `100.64.0.0/10`, which
+Tailscale drops on every interface but its own; a `zone:` or `cidr:` rule
+admits them where intended. A `host:self` allow of the same port is still
+covered by it: the plan warns, naming the ports, that those sources do not
+reach a published container, and neither refuses nor reports drift for them. An interface that gains a default route after the
+Apply, on a rule with more than listed ports, is refused by `apply` and is
+drift in `forward-check`.
+
+Per family it emits, without a port match for `port_scope = "any"`:
+
+- INPUT: `<source> fib daddr type local <family> daddr != <loopback>
+  <protocol> dport {N} accept`;
+- FORWARD: `<source> ct original <family> daddr != <loopback> ct status dnat
+  ct original proto-dst {N} meta l4proto <protocol> accept`.
+
+`any` emits no interface and no source match; each half is still limited to
+the listed ports and never matches a loopback destination. The INPUT half
+matches only this host's addresses. The FORWARD half matches the connection's
+original destination and port but cannot tell that the destination was this
+host's: the kernel would admit another manager's DNAT of a published port,
+also one translating traffic in transit or to a LAN host. Docker's own DNAT
+applies to local destinations only, and any other is refused or drift as
+follows.
+
+The kernel matches no target: a translation of a published port to anything
+but a running container publishing it is refused by `plan --observe`,
+`apply`, and `apply --dry-run`, and is drift in `forward-check` when added
+later (a translation by a manager other than Docker is also a conflict). A
+publication on loopback only (`-p 127.0.0.1:…`) stays closed. A port no
+container publishes yet is not refused; the plan says it is prepared, not
+proved. `port_scope = "any"` keeps the INPUT half, so it also admits every
+host program listening on a port, loopback excluded, from that source.
+
+A `host:self` allow of a port Docker publishes is refused, because Docker
+translates the connection away from the host, unless ONE `host:published`
+allow covers the same family, protocol, port, and all of its sources with no
+FORWARD deny ahead of it. So `host:self` over `1-65535` beside
+`host:published` over any port plans, whatever Docker publishes. For a
+`host:published` allow, and one whose interfaces are all exact names other
+than `lo`, loopback destinations are not analysed: an INPUT accept admits nothing new to them,
+and translated traffic is analysed on FORWARD. Neither is a
+`host:published` allow followed on the looped-back path, which the input
+baseline's `lo` accept decides first. On FORWARD, a `host:published` allow
+that names no input interface is followed from outside the container bridges:
+what arrives from one is accepted by the ingress exemption, so what Docker
+drops there (an internal network's way out, isolation between networks) is not
+a conflict of the published allow.
+
+**`docker:*`** is any container of this host, as a source, to `host:self` or
+`host:published` (container SSH, a host database, a published service
+reached through the host's address). It is an allow of `tcp` or `udp` with
+exact ports, ranges, or `port_scope = "any"`, on INPUT only, matched by the
+bridge the packet arrives from: `docker0`, the custom bridge names Docker
+lists, and links matching `br-0*` to `br-f*`, all of kind `bridge` (see the
+forward default above, including what else that form matches and when it is
+refused or drift). It never matches a loopback destination. Over every port
+(`port_scope = "any"` or `1-65535`) the plan and Apply warn that every
+container, one added later included, reaches every program listening on the
+host's non-loopback addresses. On IPv4 it excludes `100.64.0.0/10`, because
+Tailscale drops those sources on any interface but its own; a container
+network inside that range is not admitted. A packet a container spoofs is
+admitted like any other from its bridge. It needs no `docker-sync` and has no
+timed sets.
+
+`explain`, `audit`, `status`, `forward-check`, and the plan summary name
+what serves each published port now; that is information, never a decision.
+
+**What still needs a re-apply** after a Docker change:
+
+- an allow or deny to `docker:<id>` (pinned to the container's address and
+  bridge) when that container moves; use `host:published` for published
+  services;
+- a `docker:<id>` source: a recreated network (see
+  [`docker:` sources](#docker-sources-adr-0007-46-65-stage-5)); and, with a
+  FORWARD allow from it, any new network, because that allow excludes the
+  bridges observed at planning;
+- a new custom bridge name (`com.docker.network.bridge.name`) that does not
+  start `br-` and a hexadecimal digit (drift says so);
+- Docker installed, or first observable, after the Apply (a plan made without
+  Docker exempts `lo` alone);
+- a rule naming a container subnet, a bridge, or an address (`cidr:`,
+  `zone:`, `[[nat]]` targets) when those change;
+- a new published port that no `host:published` rule's ports include;
+- an upgrade from a build before `chains-v13`: plan, Apply, and confirm once
+  (until then the boot restore refuses the old record). Before a downgrade,
+  remove `host:published` and `docker:*` rules and Apply.
+
+A public service needs no re-apply either: a public source over its listed
+ports, as `public-web` above.
 
 ### OUTPUT (ADR-0007 4.4, 4.5, 4.8; #65 stage 3)
 
@@ -912,7 +1139,7 @@ operation in another resource, an OUTPUT scope without its connection state
 (or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
 check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
 with an output chain are recovery semantics `chains-v5` (`chains-v7` since
-#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix, `chains-v10` since the audit's element timeout, `chains-v11` since the owner decision that makes every source a pair of sets, `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline).
+#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix, `chains-v10` since the audit's element timeout, `chains-v11` since the owner decision that makes every source a pair of sets, `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline, `chains-v13` since `host:published` and the bridge-name exemption).
 
 ### NAT (ADR-0007 4.7; #65 stage 4)
 
@@ -1563,7 +1790,7 @@ reads the elements from is verified against the confirmed plan itself
 (declarations included), and a Docker observation that cannot tell a
 container that is gone from one it failed to inspect (partial, unavailable)
 is `unknown`, never `drifted`. Owned tables with these sets are recovery
-semantics `publication-v1+fence-v1+chains-v12` (`chains-v11` before the DHCPv6 accept); `chains-v10` (one set per
+semantics `publication-v1+fence-v1+chains-v13` (`chains-v12` before the published-port layout, `chains-v11` before the DHCPv6 accept); `chains-v10` (one set per
 source, deleting refreshes), `chains-v9` (the sets
 without `flags timeout`), `chains-v8` (1573ec9, 09db78d: the FORWARD accept
 without its output-interface exclusion), and `chains-v7` records (1664ae5)
@@ -2316,7 +2543,7 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v12`; `chains-v2`
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v13`; `chains-v2`
   since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
@@ -2332,7 +2559,9 @@ there is no repository-relative default policy path.
   sets `flags timeout` and adds their elements with the fixed timeout, and
   `chains-v11` since the owner decision that makes every source a pair of
   sets, the accept emitted once per set, and docker-sync add-only, and
-  `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline), and
+  `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline, and
+  `chains-v13` since the `host:published` and `docker:*` accepts and the
+  bridge-name exemption), and
   the
   worker's
   arm acknowledgement carries the same semantics with its package version

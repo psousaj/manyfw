@@ -189,10 +189,14 @@ pub(crate) fn probe_scope(policy: &manyfw_core::NormalizedPolicy) -> ProbeScope 
             .iter()
             .any(|rule| matches!(rule.source, manyfw_core::Selector::Host(_))),
         nat: !policy.nat.is_empty(),
-        docker_sources: policy
-            .rules
-            .iter()
-            .any(|rule| matches!(rule.source, manyfw_core::Selector::Docker(_))),
+        docker_sources: policy.rules.iter().any(|rule| {
+            matches!(rule.source, manyfw_core::Selector::Docker(_))
+                && !manyfw_core::is_any_container(&rule.source)
+        }),
+        published: policy.rules.iter().any(|rule| {
+            manyfw_core::is_host_published(&rule.destination)
+                || manyfw_core::is_any_container(&rule.source)
+        }),
     }
 }
 
@@ -202,6 +206,9 @@ pub(crate) struct ObservedPlan {
     pub plan: manyfw_core::backend::DiagnosticPlan,
     /// The owned-table digest read before the observation.
     pub binding: String,
+    /// Why each Docker translation read for `host:published` and `docker:*`
+    /// was not verified.
+    pub unverified: Vec<String>,
 }
 
 impl ObservedPlan {
@@ -212,7 +219,12 @@ impl ObservedPlan {
 
     /// Why the plan cannot become a transaction (empty: it can).
     pub(crate) fn refusal_reasons(&self) -> Vec<String> {
-        manyfw_core::transaction::TransactionPlan::planner_refusal_reasons(&self.input)
+        let mut reasons =
+            manyfw_core::transaction::TransactionPlan::planner_refusal_reasons(&self.input);
+        if !reasons.is_empty() && !self.unverified.is_empty() {
+            reasons.push(format!("not verified: {}", self.unverified.join("; ")));
+        }
+        reasons
     }
 }
 
@@ -225,13 +237,13 @@ pub(crate) fn plan_policy(
 ) -> Result<ObservedPlan, ObserveError> {
     let scope = probe_scope(&policy);
     let mut observed = observe(sources, scope)?;
-    let snapshot = dnat::enrich_docker_nat(
+    let (snapshot, unverified) = dnat::enrich_docker_nat(
         &policy,
         &observed.snapshot,
         &mut observed.backend,
         &observed.captured,
         observed.facts.proved.v2_probe,
-    );
+    )?;
     let input = manyfw_core::backend::PlannerInput {
         policy,
         observation: snapshot,
@@ -242,6 +254,7 @@ pub(crate) fn plan_policy(
         input,
         plan,
         binding: observed.owned_state_binding,
+        unverified,
     })
 }
 

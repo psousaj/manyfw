@@ -270,6 +270,7 @@ mod tests {
             output: true,
             nat: true,
             docker_sources: true,
+            published: true,
         }
     }
 

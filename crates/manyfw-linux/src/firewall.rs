@@ -60,6 +60,13 @@ pub struct DockerNatMapping {
     pub container_port: u16,
     pub source_subnets: Vec<ipnet::IpNet>,
     pub targets: Vec<IpAddr>,
+    /// Whether the link-local sources Docker's IPv6 translation skips
+    /// (`! -s fe80::/10`, on every one) are decided without it: they reach
+    /// INPUT at the host port. True for a publication verified for
+    /// `host:published` and `docker:*`, whose INPUT half decides them; a
+    /// `docker:<id>` allow or drop has none, so it proves that none of its
+    /// sources is link-local.
+    pub link_local_to_input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,12 +267,19 @@ fn strip_save_counters(line: &str) -> &str {
 
 /// The one nat dump of a family: the `*nat` section of the same
 /// `iptables-save -c` read the frontend dumps and the observation use
-/// (counters stripped), never a second `-t nat` read.
+/// (counters stripped), never a second `-t nat` read. A host proven to have
+/// no iptables ([`iptables_proven_absent`]) has no rule in it: an empty dump.
+/// Every other failure to read it is an error.
 fn nat_dump<R: ReadOnlyRunner + ?Sized>(
     runner: &R,
     save_program: &'static str,
 ) -> Result<String, FirewallObservationError> {
-    let dump = runner.run(save_program, &["-c"])?;
+    let dump = match runner.run(save_program, &["-c"]) {
+        Err(FirewallObservationError::Unavailable { .. }) if iptables_proven_absent(runner) => {
+            return Ok(String::new());
+        }
+        read => read?,
+    };
     let dump = std::str::from_utf8(&dump).map_err(|_| FirewallObservationError::Failed {
         program: save_program,
         code: None,
@@ -385,6 +399,7 @@ pub fn docker_dnat_identity(
             container_port: mapping.container_port,
             local_only,
             excluded_ingress,
+            bridge: None,
         })
     };
     let rule_target = |rule: &serde_json::Value| -> Option<IpAddr> {
@@ -834,6 +849,19 @@ fn planned_sources_disjoint_from(mapping: &DockerNatMapping, excluded: ipnet::Ip
         })
 }
 
+/// Whether the translation of `mapping` may skip the sources in `excluded`
+/// (`! -s`, `ip6 saddr !=`): none of its planned sources is among them, or
+/// they are exactly the link-local ones and left to INPUT.
+fn source_exclusion_admitted(mapping: &DockerNatMapping, excluded: ipnet::IpNet) -> bool {
+    planned_sources_disjoint_from(mapping, excluded)
+        || (mapping.link_local_to_input
+            && mapping.targets.first().is_some_and(IpAddr::is_ipv6)
+            && excluded == ipnet::IpNet::V6(LINK_LOCAL_V6))
+}
+
+const LINK_LOCAL_V6: ipnet::Ipv6Net =
+    ipnet::Ipv6Net::new_assert(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
+
 fn earlier_prerouting_chains_cannot_drop(
     document: &serde_json::Value,
     family: &str,
@@ -1185,7 +1213,7 @@ fn nft_json_docker_dnat_with(
                         .and_then(serde_json::Value::as_u64)
                         == Some(10)
                 {
-                    if !planned_sources_disjoint_from(mapping, "fe80::/10".parse().ok()?) {
+                    if !source_exclusion_admitted(mapping, LINK_LOCAL_V6.into()) {
                         supported_predicates = false;
                     }
                     continue;
@@ -1591,7 +1619,7 @@ fn iptables_save_docker_dnat(
                             predicates_supported = false;
                             break;
                         };
-                        if !planned_sources_disjoint_from(mapping, excluded_source) {
+                        if !source_exclusion_admitted(mapping, excluded_source) {
                             predicates_supported = false;
                             break;
                         }
@@ -1787,6 +1815,119 @@ fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
     }
     let address = address.parse::<std::net::Ipv4Addr>().ok()?;
     Some((IpAddr::V4(address), port.parse().ok()?))
+}
+
+/// Every destination NAT of Docker's shape in `captured`'s Docker chains
+/// (`iptables-save`'s nat `DOCKER` chain and the native `docker-bridges`
+/// table), as the mapping that would verify it. Only candidates: each is
+/// accepted only when [`verify_docker_nat_captured`] verifies it. Docker is
+/// not asked, so a rule's target is not known to be a container's.
+pub fn docker_dnat_candidates(
+    captured: &CapturedFirewall,
+) -> Result<Vec<DockerNatMapping>, FirewallObservationError> {
+    let mut candidates = Vec::new();
+    let mut add = |protocol: Option<&str>,
+                   host_address: Option<IpAddr>,
+                   host_port: Option<u16>,
+                   target: Option<(IpAddr, u16)>,
+                   excluded: Vec<String>| {
+        let protocol = match protocol {
+            Some("tcp") => TransportProtocol::Tcp,
+            Some("udp") => TransportProtocol::Udp,
+            _ => return,
+        };
+        let (Some(host_port), Some((target, container_port))) = (host_port, target) else {
+            return;
+        };
+        let mapping = DockerNatMapping {
+            own_bridge: match excluded.as_slice() {
+                [bridge] => Some(bridge.clone()),
+                _ => None,
+            },
+            host_address: host_address.filter(|address| !address.is_unspecified()),
+            host_port,
+            protocol,
+            container_port,
+            source_subnets: Vec::new(),
+            targets: vec![target],
+            link_local_to_input: true,
+        };
+        if !candidates.contains(&mapping) {
+            candidates.push(mapping);
+        }
+    };
+    for program in ["iptables-save", "ip6tables-save"] {
+        let saved = nat_dump(captured, program)?;
+        let mut table = "nat";
+        for line in saved.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix('*') {
+                table = name;
+                continue;
+            }
+            let tokens = strip_save_counters(line)
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            if table != "nat" || tokens.get(..2) != Some(&["-A", "DOCKER"][..]) {
+                continue;
+            }
+            let value = |flag: &str| {
+                tokens
+                    .windows(2)
+                    .find(|pair| pair[0] == flag)
+                    .map(|pair| pair[1])
+            };
+            add(
+                value("-p"),
+                value("-d")
+                    .and_then(|address| address.parse::<ipnet::IpNet>().ok())
+                    .map(|network| network.addr()),
+                value("--dport").and_then(|port| port.parse().ok()),
+                value("--to-destination").and_then(parse_nat_target),
+                iptables_excluded_ingress(line),
+            );
+        }
+    }
+    let listing = captured.listing()?;
+    for rule in listing
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("rule"))
+        .filter(|rule| rule["table"].as_str() == Some("docker-bridges"))
+    {
+        let expressions = rule["expr"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let payload = |field: &str| {
+            expressions.iter().find_map(|expression| {
+                let matcher = expression.get("match")?;
+                (matcher.pointer("/left/payload/field")?.as_str() == Some(field)).then(|| {
+                    (
+                        matcher
+                            .pointer("/left/payload/protocol")
+                            .and_then(serde_json::Value::as_str),
+                        matcher.get("right"),
+                    )
+                })
+            })
+        };
+        let dport = payload("dport");
+        let daddr = payload("daddr");
+        let target = expressions.iter().find_map(|expression| {
+            let dnat = expression.get("dnat")?;
+            Some((
+                dnat.get("addr")?.as_str()?.parse::<IpAddr>().ok()?,
+                u16::try_from(dnat.get("port")?.as_u64()?).ok()?,
+            ))
+        });
+        add(
+            dport.and_then(|(protocol, _)| protocol),
+            daddr.and_then(|(_, right)| right?.as_str()?.parse::<IpAddr>().ok()),
+            dport.and_then(|(_, right)| u16::try_from(right?.as_u64()?).ok()),
+            target,
+            nft_excluded_ingress(rule),
+        );
+    }
+    Ok(candidates)
 }
 
 /// The verified DNAT occurrences located in one listing: native rules by
@@ -2573,6 +2714,32 @@ fn xtables_tools_absent_in(directories: &[&std::path::Path]) -> bool {
     })
 }
 
+/// ADR-0007 D9: whether this host has no iptables at all, so no rules of it:
+/// neither save command is there, no distribution directory holds a frontend
+/// (a restricted `PATH` hides no installation), no legacy table is active,
+/// and the listing was read and holds no xtables expression whose parameters
+/// only a dump could give.
+fn iptables_proven_absent(runner: &(impl ReadOnlyRunner + ?Sized)) -> bool {
+    ["iptables-save", "ip6tables-save"].into_iter().all(|save| {
+        matches!(
+            runner.run(save, &["-c"]),
+            Err(FirewallObservationError::Unavailable { .. })
+        )
+    }) && [AddressFamily::Ipv4, AddressFamily::Ipv6]
+        .into_iter()
+        .all(|family| match runner.legacy_table_names(family) {
+            Ok(tables) => tables.is_none_or(|tables| tables.is_empty()),
+            Err(_) => false,
+        })
+        && runner
+            .run("nft", &["-j", "list", "ruleset"])
+            .is_ok_and(|listing| {
+                serde_json::from_slice::<serde_json::Value>(&listing)
+                    .is_ok_and(|document| !holds_xt_expression(&document))
+            })
+        && runner.xtables_tools_absent()
+}
+
 /// What a failure to start `program` means. Only a program that is not there
 /// (`NotFound`) is `Unavailable`: it has no rules to show. Any other failure
 /// to start it (resource exhaustion, a text file busy, an argument list too
@@ -2951,6 +3118,8 @@ fn capture_firewall_with(
             let _ = recorder.run(save, &["--version"]);
             let _ = recorder.legacy_table_names(family);
         }
+        // What an empty nat dump on a host without iptables rests on.
+        let _ = recorder.xtables_tools_absent();
     }
     let last = runner.run("nft", &["-j", "list", "ruleset"])?;
     if canonical_listing(&first).is_none() || canonical_listing(&first) != canonical_listing(&last)
@@ -3181,25 +3350,8 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         iptables_material.extend_from_slice(b"ipv6\0");
         iptables_material.extend_from_slice(bytes);
     }
-    // ADR-0007 D9: a frontend that is not installed has no rules to show. A
-    // host has no iptables at all only when neither save command is there,
-    // no distribution directory holds one (a restricted `PATH` hides no
-    // installation), no legacy table is active, and the listing was read and
-    // holds no xtables expression whose parameters only a dump could give.
-    let iptables_not_installed = [&ip4, &ip6]
-        .iter()
-        .all(|read| matches!(read, Err(FirewallObservationError::Unavailable { .. })))
-        && [AddressFamily::Ipv4, AddressFamily::Ipv6]
-            .iter()
-            .all(|family| match runner.legacy_table_names(*family) {
-                Ok(tables) => tables.is_none_or(|tables| tables.is_empty()),
-                Err(_) => false,
-            })
-        && nft.as_ref().is_ok_and(|listing| {
-            serde_json::from_slice::<serde_json::Value>(listing)
-                .is_ok_and(|document| !holds_xt_expression(&document))
-        })
-        && runner.xtables_tools_absent();
+    // ADR-0007 D9: a frontend that is not installed has no rules to show.
+    let iptables_not_installed = iptables_proven_absent(runner);
     let mut observations = Vec::new();
     let mut collection_complete = limitations.is_empty();
     let mut family_completeness = BTreeMap::from([

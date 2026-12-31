@@ -126,21 +126,11 @@
       "ForwardIngressExemption": {
         "family": "ipv4",
         "interfaces": [
-          "br-0123456789ab",
           "docker0",
           "lo"
         ],
         "managed_resource": "manyfw-forward-v4",
-        "bridge_links": [
-          {
-            "name": "br-0123456789ab",
-            "ifindex": 101
-          },
-          {
-            "name": "docker0",
-            "ifindex": 100
-          }
-        ]
+        "docker_bridges": true
       }
     },
     {
@@ -155,21 +145,11 @@
       "ForwardIngressExemption": {
         "family": "ipv6",
         "interfaces": [
-          "br-0123456789ab",
           "docker0",
           "lo"
         ],
         "managed_resource": "manyfw-forward-v6",
-        "bridge_links": [
-          {
-            "name": "br-0123456789ab",
-            "ifindex": 101
-          },
-          {
-            "name": "docker0",
-            "ifindex": 100
-          }
-        ]
+        "docker_bridges": true
       }
     },
     {
@@ -238,6 +218,7 @@
     "plan generation is read-only and produces typed diagnostic operations",
     "native nftables mode is evaluated independently and does not require DOCKER-USER",
     "Docker destination web: Docker firewall mode is native nftables; the published NAT path is DNAT then FORWARD; DOCKER-USER is absent in native nftables mode",
+    "Docker bridges are admitted by name form: docker0, the custom bridge names Docker lists now, and every link of kind bridge whose name starts `br-` and one hexadecimal digit (Docker writes `br-` and twelve). A network created later needs no re-plan; a link of that form that is not Docker's, or carries a default route, is refused now and is drift in forward-check",
     "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
     "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, ICMPv6 neighbor discovery/router advertisements, and (IPv6) DHCPv6 server replies from link-local addresses",
     "foreign manager resources are preserved and global atomicity is not assumed"

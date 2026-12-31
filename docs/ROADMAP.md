@@ -1,7 +1,8 @@
 # Roadmap and release gates
 
-The latest published release is **v0.6.1**: planning on hosts with Tailscale and
-Docker. v0.6.0 brought boot restore, lockout protection and Apply beside other
+The latest published release is **v0.7.0**: published ports and Docker networks
+without a new Apply. v0.6.1 brought planning on hosts with Tailscale and Docker,
+and v0.6.0 boot restore, lockout protection and Apply beside other
 firewall managers. v0.5.0, Experimental Host Enforcement
 ([#65](https://github.com/psousaj/manyfw/issues/65), ADR-0007), first ran Apply
 on real hosts behind `--experimental`. v0.4.0 (Experimental Guarded Enforcement)
@@ -53,6 +54,19 @@ gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
 
+## v0.7.0 — Published ports and Docker networks without a new Apply (published)
+
+[PR #76](https://github.com/psousaj/manyfw/pull/76); decisions and accepted
+risks in [ADR-0007](adr/0007-host-enforcement.md). KVM guest evidence is in
+[run 52877045829](TEST-MATRIX.md#run-52877045829-98f21eb-passed); none is from a
+real host, and the guests run no Tailscale.
+
+- [x] `destination = "host:published"`: host ports, whoever serves them
+- [x] `source = "docker:*"`: any container of this host
+- [x] Docker networks created after Apply keep their egress
+- [ ] Docker's native nftables backend beside Tailscale in iptables mode: its
+  publications are not verified, so planning refuses these rules
+
 ## v0.6.1 — Tailscale and Docker hosts (published)
 
 [PR #75](https://github.com/psousaj/manyfw/pull/75); decisions and limits in
@@ -63,7 +77,7 @@ The KVM guests run no Tailscale: that part has offline fixtures only
 - [x] Tailscale's packet marks and iptables 1.8.11's native `mark` listing
 - [x] Published containers on several Docker networks
 - [x] Host-network containers no longer block a deny default
-- [ ] Allows to a published service that follow the container to a new address
+- [x] Allows to a published service that follow the container to a new address (v0.7.0, `host:published`)
 
 ## v0.6.0 — Boot restore, lockout protection and coexistence (published)
 

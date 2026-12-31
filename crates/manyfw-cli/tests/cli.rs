@@ -711,6 +711,23 @@ fn check_accepts_the_v2_example_without_a_migration_notice() {
 }
 
 #[test]
+fn check_accepts_the_published_example_and_names_its_public_ports() {
+    let output = run_manyfw(&["check", "--file", "../../examples/manyfw-published.toml"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            "rule public-web: tcp port(s) 80, 443 (source any) are reachable from the internet, whoever serves them now or later"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn check_points_v1_policies_to_v2_with_an_info_diagnostic() {
     let output = run_manyfw(&["check", "--file", "../../examples/manyfw.toml"]);
     assert!(output.status.success());

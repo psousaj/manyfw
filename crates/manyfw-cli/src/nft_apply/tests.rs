@@ -1047,7 +1047,7 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
 /// not this build's recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v12");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v13");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(
@@ -1055,6 +1055,7 @@ fn recovery_semantics_mark_the_stage_two_audit_boundary() {
         checkpoint.clone()
     )));
     for older in [
+        "publication-v1+fence-v1+chains-v12",
         "publication-v1+fence-v1+chains-v11",
         "publication-v1+fence-v1+chains-v7",
         "publication-v1+fence-v1+chains-v6",
@@ -3891,6 +3892,7 @@ fn same_target_translations_refuse_allows_but_not_drops() {
 #[test]
 fn the_verifier_reason_is_carried_into_the_refusal() {
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: None,
         host_port: 18082,
         protocol: manyfw_core::docker::TransportProtocol::Tcp,

@@ -1,6 +1,6 @@
 use super::{
-    ForwardDrift, LiveLinks, NftBackend, STORE, SourceSetCheck, TxResult, backend_error,
-    check_allow_bridges, check_docker_drops, check_forward_docker_targets_with,
+    ForwardDrift, LiveLinks, LiveRoutes, NftBackend, STORE, SourceSetCheck, TxResult,
+    backend_error, check_allow_bridges, check_docker_drops, check_forward_docker_targets_with,
     check_forward_exemptions_in, check_source_set_networks_in, discover_live_docker,
     plan_has_docker_destinations, plan_has_docker_sources, plan_has_forward_rules,
     recovery_directory_metadata, source_links::live_source_links, verify_forward_nat,
@@ -68,7 +68,9 @@ pub(crate) fn forward_check() -> Report {
             live_source_links(record, observation)
         })
     };
-    check_confirmed_plan_and_sets(
+    // Who serves each `host:published` port now: information.
+    let served = std::cell::RefCell::new(Vec::new());
+    let mut report = check_confirmed_plan_and_sets(
         confirmed,
         |plan| NftBackend.verify_owned_rules(plan),
         |plan| {
@@ -82,30 +84,181 @@ pub(crate) fn forward_check() -> Report {
             )
         },
         |plan| {
-            let observation = (discover_live_docker(), manyfw_linux::link_dumps());
-            check_forward_bindings(
-                plan,
-                &source(&observation),
-                &observation.0,
-                &observation.1,
-                &manyfw_linux::local_delivery(),
-                |docker| {
-                    // One capture for every publication's verification and
-                    // translation search; an inconsistent one is unknown.
-                    let captured = super::capture(manyfw_linux::CaptureScope {
-                        nat: true,
-                        observation: false,
-                    })?;
-                    check_forward_docker_targets_with(
+            reread_once(
+                || {
+                    served.borrow_mut().clear();
+                    let observation = (discover_live_docker(), manyfw_linux::link_dumps());
+                    check_forward_bindings(
                         plan,
-                        docker,
-                        |mapping| verify_forward_nat(mapping, &captured),
-                        ForwardDrift::Publication,
+                        &source(&observation),
+                        &observation.0,
+                        &observation.1,
+                        &manyfw_linux::local_delivery(),
+                        &manyfw_linux::route_dump,
+                        |docker| {
+                            // One capture for every publication's verification
+                            // and translation search; an inconsistent one is
+                            // unknown.
+                            let captured = super::capture(manyfw_linux::CaptureScope {
+                                nat: true,
+                                observation: false,
+                            })?;
+                            if let Some(detail) = check_forward_docker_targets_with(
+                                plan,
+                                docker,
+                                |mapping| verify_forward_nat(mapping, &captured),
+                                ForwardDrift::Publication,
+                            )? {
+                                return Ok(Some(detail));
+                            }
+                            served.borrow_mut().extend(published_services(
+                                plan,
+                                docker,
+                                &captured,
+                                manyfw_linux::link_dumps,
+                            )?);
+                            let mut notes = Vec::new();
+                            let drift = check_published_ports(
+                                plan,
+                                docker,
+                                &captured,
+                                manyfw_linux::link_dumps,
+                                (
+                                    manyfw_linux::local_addresses(),
+                                    manyfw_linux::local_delivery(),
+                                ),
+                                &manyfw_linux::route_dump,
+                                &mut notes,
+                            );
+                            served.borrow_mut().extend(notes);
+                            drift
+                        },
                     )
                 },
+                |found| matches!(found, Ok(None)),
             )
         },
-    )
+    );
+    report.details.extend(served.into_inner());
+    report
+}
+
+/// Docker, the links, and the firewall are read one after another, so a
+/// container recreated between those reads can look like drift. What does not
+/// pass is read once more, whole, and the second result is the one reported.
+pub(super) fn reread_once<T>(mut read: impl FnMut() -> T, passes: impl FnOnce(&T) -> bool) -> T {
+    let first = read();
+    if passes(&first) { first } else { read() }
+}
+
+/// [`manyfw_core::backend::published_services`] of `plan` on the live state.
+fn published_services(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    captured: &manyfw_linux::CapturedFirewall,
+    links: impl FnOnce() -> LiveLinks,
+) -> TxResult<Vec<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    if !manyfw_core::backend::has_published_operations(&operations) {
+        return Ok(Vec::new());
+    }
+    let (verified, _) = super::verified_published_dnats(&operations, captured, links)?;
+    Ok(manyfw_core::backend::published_services(
+        &operations,
+        &verified,
+        docker,
+    ))
+}
+
+/// The `host:published` ports of `plan` on the live state: nothing but
+/// Docker translates them, and whoever Docker translates them to is a
+/// container. Foreign drops and rejects of what they allow, which only
+/// restrict (a ban), are judged as the boot restore judges them: named in
+/// `notes`, and no drift.
+pub(super) fn check_published_ports(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    captured: &manyfw_linux::CapturedFirewall,
+    links: impl FnOnce() -> LiveLinks,
+    (sources, delivery): (
+        manyfw_core::backend::LocalSources,
+        manyfw_core::backend::LocalSources,
+    ),
+    routes: LiveRoutes<'_>,
+    notes: &mut Vec<String>,
+) -> TxResult<Option<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    if !manyfw_core::backend::has_published_operations(&operations) {
+        return Ok(None);
+    }
+    if let Some(detail) = super::check_published_uplinks(&operations, routes)? {
+        return Ok(Some(detail));
+    }
+    let links = links();
+    let (verified, unverified) =
+        super::verified_published_dnats(&operations, captured, || links.clone())?;
+    // The published forwards, and the exemption their analysis reads which
+    // ingress is the containers' from.
+    let forwards = operations
+        .iter()
+        .filter(|operation| {
+            manyfw_core::backend::is_published_forward(operation)
+                || matches!(
+                    operation,
+                    manyfw_core::backend::PlanOperation::ForwardIngressExemption { .. }
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let listing = captured.listing().map_err(super::capture_error)?;
+    let judged = super::judge_foreign_rules_for_restore(
+        &listing,
+        &forwards,
+        &captured.legacy(),
+        &captured.dumps(),
+        Some(sources),
+        Some(delivery),
+        &verified,
+    );
+    match judged {
+        Err(error) => {
+            return Ok(Some(
+                super::with_unverified_reasons(error, &unverified).to_string(),
+            ));
+        }
+        Ok(shadowed) => {
+            // As the boot restore: no such exception for a policy that
+            // translates addresses. `forwards` hides the translations from
+            // the judgement above.
+            let translates = operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    manyfw_core::backend::PlanOperation::EnsureTranslation { .. }
+                )
+            });
+            if let Some(allow) = shadowed.first().filter(|_| translates) {
+                return Ok(Some(format!(
+                    "{} (the confirmed policy translates addresses (NAT), so a shadowed allow is drift)",
+                    allow.finding
+                )));
+            }
+            notes.extend(shadowed.iter().map(|allow| {
+                format!(
+                    "not drift, since it only refuses more: {} (`manyfw status` reports it as a conflict, and the next Apply refuses it)",
+                    allow.finding
+                )
+            }));
+        }
+    }
+    super::published_target_drift(&operations, docker, captured, || links)
 }
 
 /// Every binding the confirmed plan's FORWARD state depends on (#65
@@ -120,9 +273,10 @@ fn check_forward_bindings(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
+    routes: LiveRoutes<'_>,
     publications: impl FnOnce(&manyfw_core::docker::DockerDiscoveryResult) -> TxResult<Option<String>>,
 ) -> TxResult<Option<String>> {
-    if let Some(detail) = check_forward_exemptions_in(plan, source, docker, links)? {
+    if let Some(detail) = check_forward_exemptions_in(plan, source, docker, links, routes)? {
         return Ok(Some(detail));
     }
     if let Some(detail) = check_allow_bridges(plan, docker, links)? {
@@ -148,6 +302,7 @@ pub(super) fn check_forward_bindings_for_tests(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
+    routes: LiveRoutes<'_>,
 ) -> TxResult<Option<String>> {
     check_forward_bindings(
         plan,
@@ -155,6 +310,7 @@ pub(super) fn check_forward_bindings_for_tests(
         docker,
         links,
         delivery,
+        routes,
         |_| Ok(None),
     )
 }

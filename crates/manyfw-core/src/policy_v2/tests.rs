@@ -930,3 +930,334 @@ fn nat_duplicates_compare_effective_translations() {
     ));
     assert_eq!(error(&conflict), ErrorCode::Conflict);
 }
+
+/// A v2 document with an interface-only tailnet, a subnet-only zone, an
+/// interface pattern, and `body`.
+fn intent(body: &str) -> String {
+    format!(
+        "version = 2\ndefault_action = \"deny\"\n\n[zones.tailnet]\ninterfaces = [\"tailscale0\"]\n\n[zones.office]\nsubnets = [\"198.51.100.0/24\"]\n\n[zones.vpns]\ninterfaces = [\"wg*\"]\n\n[zones.everyone]\nsubnets = [\"0.0.0.0/0\"]\n\n[zones.wan]\ninterfaces = [\"eth0\"]\n\n{body}"
+    )
+}
+
+fn intent_rule(id: &str, source: &str, destination: &str, rest: &str) -> String {
+    format!(
+        "[[rules]]\nid = \"{id}\"\nsource = \"{source}\"\ndestination = \"{destination}\"\n{rest}"
+    )
+}
+
+const ANY_TCP: &str =
+    "protocol = \"tcp\"\nport_scope = \"any\"\naction = \"allow\"\npriority = 20\n";
+const TCP_22: &str = "protocol = \"tcp\"\nports = [22]\naction = \"allow\"\npriority = 20\n";
+
+fn published(source: &str, rest: &str) -> String {
+    intent(&intent_rule("p", source, "host:published", rest))
+}
+
+#[test]
+fn v2_host_published_accepts_named_sources_with_exact_or_any_ports() {
+    for source in [
+        "zone:tailnet",
+        "zone:office",
+        "cidr:203.0.113.0/24",
+        "docker:*",
+    ] {
+        parse_and_normalize(&published(source, TCP_22))
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+    for rest in [
+        ANY_TCP,
+        "protocol = \"udp\"\nports = [\"1-65535\"]\naction = \"allow\"\npriority = 20\n",
+    ] {
+        parse_and_normalize(&published("zone:tailnet", rest)).unwrap();
+    }
+}
+
+#[test]
+fn v2_host_published_refuses_every_symbolic_source() {
+    for source in [
+        "docker:app",
+        "host:self",
+        "host:published",
+        "zone:vpns",
+        "identity:app",
+    ] {
+        let message = error_message(&published(source, TCP_22));
+        assert!(message.contains("Invalid"), "{source}: {message}");
+    }
+}
+
+/// A source open to the internet is given individually listed ports only,
+/// with a warning that names them; a private one keeps ranges and any port.
+#[test]
+fn v2_a_public_published_source_takes_listed_ports_only() {
+    let ports =
+        |ports: &str| format!("protocol = \"tcp\"\n{ports}\naction = \"allow\"\npriority = 20\n");
+    for source in [
+        "any",
+        "cidr:0.0.0.0/0",
+        "cidr:::/0",
+        "cidr:203.0.113.0/24",
+        "cidr:2001:db8::/32",
+        "cidr:10.0.0.0/7",
+        "zone:everyone",
+        "zone:office",
+    ] {
+        for wide in [
+            "port_scope = \"any\"",
+            "ports = [\"80-81\"]",
+            "ports = [443, \"8000-8010\"]",
+            "ports = [\"1-65535\"]",
+        ] {
+            let message = error_message(&published(source, &ports(wide)));
+            assert!(
+                message.contains("individually listed"),
+                "{source} {wide}: {message}"
+            );
+        }
+        // Adjacent listed ports are not a range.
+        let report = parse_and_normalize(&published(source, &ports("ports = [81, 80, 443, 80]")))
+            .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert!(
+            report.diagnostics.iter().any(|d| d
+                .message
+                .contains("tcp port(s) 80, 81, 443 (source ")
+                && d.message
+                    .contains("reachable from the internet, whoever serves them now or later")),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+    for source in [
+        "zone:tailnet",
+        "cidr:10.0.0.0/8",
+        "cidr:192.168.1.0/24",
+        "cidr:100.64.0.0/10",
+        "cidr:fd00::/8",
+        "docker:*",
+    ] {
+        for wide in ["port_scope = \"any\"", "ports = [\"8000-8010\"]"] {
+            let report = parse_and_normalize(&published(source, &ports(wide)))
+                .unwrap_or_else(|error| panic!("{source} {wide}: {error:?}"));
+            assert!(
+                !report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("internet")),
+                "{source}: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn v2_host_published_is_an_allow_of_tcp_or_udp_in_a_destination_only() {
+    for rest in [
+        "protocol = \"tcp\"\nports = [22]\naction = \"deny\"\npriority = 20\n",
+        "protocol = \"tcp\"\nports = [22]\naction = \"reject\"\npriority = 20\n",
+        "protocol = \"icmp\"\naction = \"allow\"\npriority = 20\n",
+    ] {
+        parse_and_normalize(&published("zone:tailnet", rest)).unwrap_err();
+    }
+    parse_and_normalize(&intent(&intent_rule("p", "host:published", "any", TCP_22))).unwrap_err();
+    let nat_to_published = intent(
+        "[[nat]]\nid = \"n\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:published\"\nprotocol = \"tcp\"\nports = [80]\nto_address = \"10.0.0.2\"\npriority = 1\n",
+    );
+    assert_eq!(error(&nat_to_published), ErrorCode::InvalidSelectorPosition);
+}
+
+#[test]
+fn v2_any_container_is_an_allow_source_to_this_host() {
+    const RANGE: &str =
+        "protocol = \"tcp\"\nports = [\"8000-8010\"]\naction = \"allow\"\npriority = 20\n";
+    const FULL: &str =
+        "protocol = \"tcp\"\nports = [\"1-65535\"]\naction = \"allow\"\npriority = 20\n";
+    for destination in ["host:self", "host:published"] {
+        for (rest, warned) in [
+            (TCP_22, false),
+            (RANGE, false),
+            (ANY_TCP, true),
+            (FULL, true),
+        ] {
+            let report =
+                parse_and_normalize(&intent(&intent_rule("c", "docker:*", destination, rest)))
+                    .unwrap_or_else(|error| panic!("{destination} {rest}: {error:?}"));
+            assert_eq!(
+                report.diagnostics.iter().any(|d| d
+                    .message
+                    .contains("every container reaches every tcp program")),
+                warned,
+                "{destination} {rest}: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+    for (destination, rest) in [
+        (
+            "host:self",
+            "protocol = \"icmp\"\naction = \"allow\"\npriority = 20\n",
+        ),
+        (
+            "host:self",
+            "protocol = \"tcp\"\nports = [22]\naction = \"deny\"\npriority = 20\n",
+        ),
+        ("host:local-address:192.0.2.1", TCP_22),
+        ("cidr:192.0.2.0/24", TCP_22),
+        ("zone:wan", TCP_22),
+        ("docker:app", TCP_22),
+        ("docker:*", TCP_22),
+        ("any", TCP_22),
+    ] {
+        parse_and_normalize(&intent(&intent_rule("c", "docker:*", destination, rest)))
+            .map(|_| ())
+            .expect_err(&format!("{destination} {rest}"));
+    }
+    // `docker:*` names no destination either.
+    parse_and_normalize(&intent(&intent_rule(
+        "c",
+        "zone:tailnet",
+        "docker:*",
+        TCP_22,
+    )))
+    .unwrap_err();
+}
+
+fn deny_then_published(deny_source: &str, deny_rest: &str) -> String {
+    intent(&format!(
+        "{}\n{}",
+        intent_rule("d", deny_source, "host:self", deny_rest),
+        intent_rule("p", "zone:tailnet", "host:published", ANY_TCP),
+    ))
+}
+
+#[test]
+fn v2_a_deny_to_this_host_that_forwarding_would_bypass_is_refused_or_warned() {
+    const DENY: &str = "protocol = \"tcp\"\nports = [22]\naction = \"deny\"\npriority = 10\n";
+    for source in ["zone:tailnet", "any"] {
+        assert_eq!(
+            error(&deny_then_published(source, DENY)),
+            ErrorCode::Conflict,
+            "{source}"
+        );
+    }
+    // Equal priority is refused too; a later deny is shadowed by the allow.
+    let equal = DENY.replace("priority = 10", "priority = 20");
+    assert_eq!(
+        error(&deny_then_published("zone:tailnet", &equal)),
+        ErrorCode::Conflict
+    );
+    let later = DENY.replace("priority = 10", "priority = 30");
+    parse_and_normalize(&deny_then_published("zone:tailnet", &later)).unwrap();
+    // Disjoint interfaces never meet; an unknown relation is refused.
+    let report = parse_and_normalize(&deny_then_published("zone:wan", DENY)).unwrap();
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("forwarded")),
+        "{:?}",
+        report.diagnostics
+    );
+    let message = error_message(&deny_then_published("zone:office", DENY));
+    assert!(
+        message.contains("Conflict") && message.contains("forwarded"),
+        "{message}"
+    );
+}
+
+/// A deny to an address or zone may name this host, whose addresses `check`
+/// does not know: it says so, unless nothing can overlap.
+#[test]
+fn v2_a_deny_to_a_network_before_a_published_allow_is_warned_by_check() {
+    let policy = |source: &str, destination: &str, rest: &str, allow: &str| {
+        intent(&format!(
+            "{}\n{}",
+            intent_rule("d", source, destination, rest),
+            intent_rule("p", allow, "host:published", TCP_22),
+        ))
+    };
+    const DENY: &str = "protocol = \"tcp\"\nports = [22]\naction = \"deny\"\npriority = 10\n";
+    let warned = |text: String| {
+        parse_and_normalize(&text)
+            .unwrap_or_else(|error| panic!("{error:?}\n{text}"))
+            .diagnostics
+            .iter()
+            .any(|d| {
+                d.code == DiagnosticCode::UnknownOverlap
+                    && d.message.contains("an address of this host")
+                    && d.message.contains("docker:<id>")
+            })
+    };
+    for destination in ["cidr:203.0.113.10", "cidr:0.0.0.0/0", "cidr:2001:db8::/32"] {
+        assert!(
+            warned(policy("zone:tailnet", destination, DENY, "zone:tailnet")),
+            "{destination}"
+        );
+        assert!(
+            warned(policy("any", destination, DENY, "zone:office")),
+            "{destination}"
+        );
+    }
+    // Loopback is never a published destination; disjoint sources, other
+    // ports or protocols, a later deny, and a `docker:*` allow, which has no
+    // FORWARD rule, are not warned about.
+    let other_port = DENY.replace("[22]", "[23]");
+    let other_protocol = DENY.replace("tcp", "udp");
+    let later = DENY.replace("priority = 10", "priority = 30");
+    for text in [
+        policy("zone:tailnet", "cidr:127.0.0.0/8", DENY, "zone:tailnet"),
+        policy("zone:wan", "cidr:203.0.113.10", DENY, "zone:tailnet"),
+        policy(
+            "zone:tailnet",
+            "cidr:203.0.113.10",
+            &other_port,
+            "zone:tailnet",
+        ),
+        policy(
+            "zone:tailnet",
+            "cidr:203.0.113.10",
+            &other_protocol,
+            "zone:tailnet",
+        ),
+        policy("zone:tailnet", "cidr:203.0.113.10", &later, "zone:tailnet"),
+        policy("any", "cidr:203.0.113.10", DENY, "docker:*"),
+    ] {
+        assert!(!warned(text.clone()), "{text}");
+    }
+}
+
+#[test]
+fn v2_overlapping_intent_allows_are_not_reported_as_unknown_overlaps() {
+    let report = parse_and_normalize(&intent(&format!(
+        "{}\n{}\n{}",
+        intent_rule("a", "zone:tailnet", "host:self", ANY_TCP),
+        intent_rule("p", "zone:tailnet", "host:published", ANY_TCP),
+        intent_rule("c", "docker:*", "host:self", TCP_22),
+    )))
+    .unwrap();
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnknownOverlap),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn v2_a_spoofable_published_source_is_accepted_with_a_warning() {
+    for source in ["zone:office", "cidr:203.0.113.0/24"] {
+        let report = parse_and_normalize(&published(source, TCP_22)).unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("spoof")),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+    }
+    let report = parse_and_normalize(&published("zone:tailnet", TCP_22)).unwrap();
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+}

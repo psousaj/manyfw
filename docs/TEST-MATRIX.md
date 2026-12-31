@@ -747,6 +747,7 @@ Stage-2 third audit regressions (2026-12-04):
 | A `container:` chain into a host container is on the host; an untellable namespace refuses; paused, restarting and unnamed states count; the notice names sharers | `a_replica_in_a_host_containers_namespace_is_on_the_host`, `a_container_network_that_cannot_be_followed_refuses_the_rule`, `a_host_replica_that_may_run_is_on_the_host`, `the_host_network_notice_names_the_containers_sharing_it` |
 | A `docker:` drop on INPUT revalidates live Docker (early, final, dry run); a replica moved into or out of the host namespace is drift for Apply and `forward-check` | `tests_docker_drops::*`, `a_drop_planned_on_input_revalidates_docker_before_apply` |
 | An IPv6 publication of a container on several networks is the address its `ip6` DNAT names | `an_ipv6_publication_on_several_networks_is_the_address_its_dnat_names` |
+| Docker's dual-stack TCP and UDP publications in its iptables and native nftables forms plan, are admitted, pass the restore judgement and `forward-check`, with `ip6 saddr != fe80::/10` on every translation; a foreign translation (of link-local sources too), any other source exclusion, and a `docker:` allow that may have link-local sources refuse; an internal network is not drift | `tailscale_tests::docker_ipv6::*` |
 | Joining classes that differ only in ports is their exact union | `dedup_joins_the_exact_union_of_ports`, `dedup_keeps_classes_that_differ_in_anything_but_ports`, `a_later_drop_sees_the_joined_ports` |
 | A wildcard publication behind a foreign exclusion stays shadowed by what is not provably disjoint | `a_wildcard_publication_behind_a_foreign_exclusion_stays_shadowed` |
 | The producer verifies every owned object | `an_unexpected_owned_object_is_refused` |
@@ -1463,8 +1464,9 @@ KVM guests only, not on a real host.
 
 **Accepted run: [run 51796052408](#run-51796052408-3921427-passed) on
 `3921427`**, repeated in full by [run 52795346907](#run-52795346907-9297714-passed)
-for v0.6.1: fifteen shards, 145 scenario
-records, all `Passed`. It repeated every scenario of
+for v0.6.1 and, with one scenario more, by
+[run 52877045829](#run-52877045829-98f21eb-passed) for v0.7.0: fifteen shards,
+145 scenario records (147 for v0.7.0), all `Passed`. It repeated every scenario of
 [run 51746310523](#run-51746310523-0aa7b87-passed),
 [run 51720893851](#run-51720893851-5b307e3-passed),
 [run 51688354305](#run-51688354305-0a5bf24-passed) and
@@ -1730,19 +1732,11 @@ route never covers the harness's address. A `dnat` target or a destination
 network in the prefix, an encapsulated default route, `seg6` and MPLS
 encapsulation, and a boot with such a route are not exercised.
 
-`boot_restore_after_reboot` requires a `healthy` status after the reboot. One
-exception, in a Docker guest: `docker0` has another ifindex than when the plan
-was made, and the only item not good is `docker_publications: drifted`, naming
-`docker0` and both indexes, with a FORWARD default deny. The scenario then also
-requires real probes (a new SSH connection accepted, another client dropped)
-and that a new plan, Apply and confirm return `status` to `healthy`, and records
-which branch ran. The Ubuntu Docker shards do not observe this limit, for want
-of an assertion, not of the condition:
-`docker_forward_default_after_reboot` reads no `status` after its reboot, the
-`docker_source_*` policies have no FORWARD default, and those shards do not run
-`boot_restore_after_reboot`. `boot_ordering_no_cycle` on `debian` asserts
-`healthy` under a FORWARD default and passed: its plan is made on a boot that
-already gave `docker0` the index every later boot gives it.
+`boot_restore_after_reboot` requires a `healthy` status after the reboot, in a
+Docker guest too: Docker's bridges are exempted by name form, so a `docker0`
+that the reboot renumbered is no drift. Runs up to 52795346907 accepted a
+`degraded` status for that one item; the scenario with the exception removed
+has not run in KVM.
 
 `debian_kernel_and_nft_versions` also fails unless the IPv6 default route
 carries a nexthop ID (`nhid`), so the shard keeps covering that host shape. The
@@ -1867,7 +1861,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51796052408](#run-51796052408-3921427-passed): every listed shard's record is `Passed`, with `ssh_access` in the `debian` branch |
+| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 52877045829](#run-52877045829-98f21eb-passed): every listed shard's record is `Passed`; it requires `healthy` for a renumbered `docker0`, which earlier runs accepted as `degraded` |
 | `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1877,6 +1871,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_kernel_and_nft_versions` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_published_intent_without_reapply` | docker, docker-nft | Passed | [run 52877045829](#run-52877045829-98f21eb-passed): every listed shard's record is `Passed`; one Apply and confirm (naming the public ports 80, 81 and 443), a TCP and a UDP service for the allowed source only over IPv4 and IPv6, a container refused a host port no rule names, a proxy on 80 and 443 that answers every source and moves to another network, an internal network without egress, a paused and resumed container, new default-named dual-stack networks and services on new ports, a removed and recreated network, a Docker restart, a reboot, a foreign translation and a bridge that is not Docker's reported as drift and then removed, and host programs on freed ports over IPv4 and IPv6; `forward-check` in_sync, `status` healthy and the confirmed transaction unchanged, with no further ManyFW command |
 | `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_daemon_stop` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_dualstack_refilled_after_reboot` | docker | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
@@ -1974,6 +1969,31 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
+
+### Run 52877045829 (98f21eb): passed
+
+Candidate `98f21ebae1dc417d3ef72e2ab09397df88c7c4d9`, hosted-runner run
+[52877045829](https://github.com/psousaj/manyfw/actions/runs/52877045829),
+`kvm_suites=all`. Every suite passed, both evidence gates included, with 147
+`vps-host` records, all `Passed`, in disposable KVM guests only. The commit
+after it changes Markdown and raises the version to 0.7.0, with no other code
+change. Reviewed here: the job results, the status of the 147 records and the
+checks of `docker_published_intent_without_reapply`.
+
+What it adds, with Docker's iptables and native nftables backends: after one
+Apply and confirm, new networks and services, a redeploy, a removed network, a
+paused container, a Docker restart and a reboot leave the allowed source, the
+egress and the host port of containers working over IPv4 and IPv6, `status`
+healthy and `forward-check` in_sync, with that Apply still the only one. A
+foreign translation and a bridge that is not Docker's are reported as drift.
+
+It does **not** show Tailscale's rules on a real kernel, or any real host. The
+runs before it failed:
+[52847166059](https://github.com/psousaj/manyfw/actions/runs/52847166059) on
+`7aac63b`, because Docker's IPv6 publications were not verified (fixed) and a
+harness function was defined twice;
+[52827433334](https://github.com/psousaj/manyfw/actions/runs/52827433334) on
+`6933278`, on harness errors alone.
 
 ### Run 52795346907 (9297714): passed
 

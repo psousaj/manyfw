@@ -3288,7 +3288,11 @@ fn v2_deny_default_plans_the_forward_default_and_its_container_bridge_exemption(
     fixture.policy = v2_policy_with("deny", "", &v2_rule("zone:lan", "host:self", "allow"));
     let fixture = with_docker_networks(
         fixture,
-        &[("bridge", "docker0"), ("app_net", "br-0123456789ab")],
+        &[
+            ("bridge", "docker0"),
+            ("app_net", "br-0123456789ab"),
+            ("edge", "edge0"),
+        ],
     );
     let plan = Planner::plan(&fixture);
     assert_eq!(
@@ -3309,20 +3313,14 @@ fn v2_deny_default_plans_the_forward_default_and_its_container_bridge_exemption(
         assert!(
             plan.operations
                 .contains(&PlanOperation::ForwardIngressExemption {
-                    // Each exempted bridge with its correlated link.
-                    bridge_links: vec![
-                        crate::backend::BridgeLink {
-                            name: "br-0123456789ab".into(),
-                            ifindex: 101,
-                        },
-                        crate::backend::BridgeLink {
-                            name: "docker0".into(),
-                            ifindex: 100,
-                        },
-                    ],
+                    // Docker's own names are admitted by pattern, so only
+                    // `docker0` and a custom name are listed, and no link is
+                    // bound: a network recreated since keeps its egress.
+                    bridge_links: Vec::new(),
                     family,
-                    interfaces: vec!["br-0123456789ab".into(), "docker0".into(), "lo".into()],
+                    interfaces: vec!["docker0".into(), "edge0".into(), "lo".into()],
                     managed_resource: resource.clone(),
+                    docker_bridges: true,
                 })
         );
         assert!(plan.operations.contains(&PlanOperation::SetManagedDefault {

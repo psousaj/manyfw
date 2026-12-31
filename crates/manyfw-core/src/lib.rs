@@ -20,7 +20,10 @@ mod policy_v2;
 pub mod snapshot;
 pub mod transaction;
 
-pub use policy_v2::migration_diagnostic;
+pub use policy_v2::{
+    is_any_container, is_host_published, is_private_network, listed_ports_only,
+    migration_diagnostic,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationReport {
@@ -547,7 +550,10 @@ fn normalize_rule(
         code: ErrorCode::InvalidAction,
         message: format!("unsupported action {action_text:?}"),
     })?;
-    let ports = normalize_ports(raw.ports, raw.port_scope, protocol)?;
+    // `host:published` tells individually listed ports from a range (the
+    // internet may be given only the former).
+    let listed = schema == Schema::V2 && is_host_published(&destination);
+    let ports = normalize_ports(raw.ports, raw.port_scope, protocol, listed)?;
 
     let rule = Rule {
         id,
@@ -667,6 +673,7 @@ fn normalize_ports(
     ports: Option<Vec<RawPort>>,
     port_scope: Option<String>,
     protocol: Protocol,
+    keep_listed: bool,
 ) -> Result<PortScope, PolicyError> {
     if ports.is_some() && port_scope.is_some() {
         return Err(Validation {
@@ -685,6 +692,12 @@ fn normalize_ports(
     }
     match (ports, port_scope.as_deref()) {
         (Some(values), None) if !values.is_empty() => {
+            // Adjacent ports stay apart when every one was listed: merged,
+            // they would read as a written range.
+            let listed = keep_listed
+                && values
+                    .iter()
+                    .all(|value| matches!(value, RawPort::Number(_)));
             let mut ranges = values
                 .into_iter()
                 .map(parse_port)
@@ -693,7 +706,7 @@ fn normalize_ports(
             let mut normalized: Vec<PortRange> = Vec::new();
             for range in ranges {
                 if let Some(previous) = normalized.last_mut() {
-                    if u32::from(range.start) <= u32::from(previous.end) + 1 {
+                    if u32::from(range.start) <= u32::from(previous.end) + u32::from(!listed) {
                         previous.end = previous.end.max(range.end);
                         continue;
                     }
@@ -1035,16 +1048,19 @@ fn analyze_rules(rules: &[Rule]) -> Result<Vec<Diagnostic>, PolicyError> {
                         rule_ids: vec![left.id.clone(), right.id.clone()],
                     });
                 }
-                Overlap::Unknown => diagnostics.push(Diagnostic {
-                    code: DiagnosticCode::UnknownOverlap,
-                    severity: Severity::Warning,
-                    message: "symbolic selector overlap requires runtime resolution".into(),
-                    location: Some(format!(
-                        "rules[id=\"{}\"],rules[id=\"{}\"]",
-                        left.id, right.id
-                    )),
-                    rule_ids: vec![left.id.clone(), right.id.clone()],
-                }),
+                // First match cannot change what two allows admit, and
+                // every `docker:*`/`host:published` pair is symbolic.
+                Overlap::Unknown if !policy_v2::is_intent_allow_pair(left, right) => diagnostics
+                    .push(Diagnostic {
+                        code: DiagnosticCode::UnknownOverlap,
+                        severity: Severity::Warning,
+                        message: "symbolic selector overlap requires runtime resolution".into(),
+                        location: Some(format!(
+                            "rules[id=\"{}\"],rules[id=\"{}\"]",
+                            left.id, right.id
+                        )),
+                        rule_ids: vec![left.id.clone(), right.id.clone()],
+                    }),
                 _ => {}
             }
         }

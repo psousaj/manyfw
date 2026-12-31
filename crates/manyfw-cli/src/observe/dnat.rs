@@ -20,8 +20,10 @@
 //! The scratch plan is never reported: the caller plans the returned
 //! snapshot for real.
 
+use super::ObserveError;
 use crate::nft_apply::{
     UNVERIFIED_NAT_SHAPE, allow_nat_mapping, describe_nat_mapping, drop_nat_mapping,
+    verify_docker_dnat_candidates,
 };
 use manyfw_core::NormalizedPolicy;
 use manyfw_core::Selector;
@@ -146,6 +148,9 @@ fn locate_target(
         container_port: endpoint.container_port,
         source_subnets: Vec::new(),
         targets: vec![address],
+        // Only which address the translation names is asked here; each
+        // allow is then verified with its own sources.
+        link_local_to_input: true,
     };
     let publication = format!(
         "the publication of port {} to container port {} of {listed}",
@@ -274,20 +279,42 @@ pub(crate) fn enrich_docker_nat(
     backend: &mut BackendCapabilityObservation,
     captured: &CapturedFirewall,
     v2_probe: bool,
-) -> ObservationSnapshot {
+) -> Result<(ObservationSnapshot, Vec<String>), ObserveError> {
     let observed = snapshot.docker();
     let docker = locate_publication_targets(observed.clone(), captured);
+    // `host:published` and `docker:*` name no container: every translation
+    // of Docker's shape in the capture is verified, as admission does. One
+    // that cannot be verified is left to the analysis, which refuses what it
+    // may affect; a failure to read them is the planner's failure, as Apply's.
+    let (mut published, unverified) = if v2_probe && reads_published(policy) {
+        let host = snapshot.host();
+        verify_docker_dnat_candidates(
+            captured,
+            |_| true,
+            || {
+                Ok((
+                    host.interfaces.records.clone(),
+                    host.addresses.records.clone(),
+                ))
+            },
+        )
+        .map_err(|error| ObserveError(error.to_string()))?
+    } else {
+        Default::default()
+    };
     if !docker
         .containers
         .iter()
         .flat_map(|container| &container.observed_endpoints)
         .any(is_tentative)
     {
-        return if docker == observed {
+        record_verified(backend, published);
+        let snapshot = if docker == observed {
             snapshot.clone()
         } else {
             ObservationSnapshot::compose(docker, snapshot.host())
         };
+        return Ok((snapshot, unverified));
     }
     // Pass 1: the scratch plan, every tentative endpoint a NAT.
     let mut scratch = docker.clone();
@@ -398,12 +425,34 @@ pub(crate) fn enrich_docker_nat(
             None => {}
         }
     }
-    if v2_probe && !verified.is_empty() {
-        if let Some(ruleset) = backend.observation.ruleset.as_mut() {
-            ruleset.verified_dnat = verified;
-        }
+    published.retain(|identity| !verified.contains(identity));
+    if v2_probe {
+        verified.extend(published);
+        record_verified(backend, verified);
     }
-    ObservationSnapshot::compose(enriched, snapshot.host())
+    Ok((
+        ObservationSnapshot::compose(enriched, snapshot.host()),
+        unverified,
+    ))
+}
+
+/// Whether a rule of `policy` admits connections Docker translates without
+/// naming its containers.
+fn reads_published(policy: &NormalizedPolicy) -> bool {
+    policy.rules.iter().any(|rule| {
+        manyfw_core::is_host_published(&rule.destination)
+            || manyfw_core::is_any_container(&rule.source)
+    })
+}
+
+/// The verified DNAT rules, as the backend observation carries them.
+fn record_verified(backend: &mut BackendCapabilityObservation, verified: Vec<VerifiedDnat>) {
+    if verified.is_empty() {
+        return;
+    }
+    if let Some(ruleset) = backend.observation.ruleset.as_mut() {
+        ruleset.verified_dnat = verified;
+    }
 }
 
 #[cfg(test)]
