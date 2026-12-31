@@ -3892,6 +3892,7 @@ fn same_target_translations_refuse_allows_but_not_drops() {
 #[test]
 fn the_verifier_reason_is_carried_into_the_refusal() {
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: None,
         host_port: 18082,
         protocol: manyfw_core::docker::TransportProtocol::Tcp,

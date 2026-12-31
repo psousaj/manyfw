@@ -60,6 +60,13 @@ pub struct DockerNatMapping {
     pub container_port: u16,
     pub source_subnets: Vec<ipnet::IpNet>,
     pub targets: Vec<IpAddr>,
+    /// Whether the link-local sources Docker's IPv6 translation skips
+    /// (`! -s fe80::/10`, on every one) are decided without it: they reach
+    /// INPUT at the host port. True for a publication verified for
+    /// `host:published` and `docker:*`, whose INPUT half decides them; a
+    /// `docker:<id>` allow or drop has none, so it proves that none of its
+    /// sources is link-local.
+    pub link_local_to_input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +849,19 @@ fn planned_sources_disjoint_from(mapping: &DockerNatMapping, excluded: ipnet::Ip
         })
 }
 
+/// Whether the translation of `mapping` may skip the sources in `excluded`
+/// (`! -s`, `ip6 saddr !=`): none of its planned sources is among them, or
+/// they are exactly the link-local ones and left to INPUT.
+fn source_exclusion_admitted(mapping: &DockerNatMapping, excluded: ipnet::IpNet) -> bool {
+    planned_sources_disjoint_from(mapping, excluded)
+        || (mapping.link_local_to_input
+            && mapping.targets.first().is_some_and(IpAddr::is_ipv6)
+            && excluded == ipnet::IpNet::V6(LINK_LOCAL_V6))
+}
+
+const LINK_LOCAL_V6: ipnet::Ipv6Net =
+    ipnet::Ipv6Net::new_assert(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
+
 fn earlier_prerouting_chains_cannot_drop(
     document: &serde_json::Value,
     family: &str,
@@ -1193,7 +1213,7 @@ fn nft_json_docker_dnat_with(
                         .and_then(serde_json::Value::as_u64)
                         == Some(10)
                 {
-                    if !planned_sources_disjoint_from(mapping, "fe80::/10".parse().ok()?) {
+                    if !source_exclusion_admitted(mapping, LINK_LOCAL_V6.into()) {
                         supported_predicates = false;
                     }
                     continue;
@@ -1599,7 +1619,7 @@ fn iptables_save_docker_dnat(
                             predicates_supported = false;
                             break;
                         };
-                        if !planned_sources_disjoint_from(mapping, excluded_source) {
+                        if !source_exclusion_admitted(mapping, excluded_source) {
                             predicates_supported = false;
                             break;
                         }
@@ -1830,6 +1850,7 @@ pub fn docker_dnat_candidates(
             container_port,
             source_subnets: Vec::new(),
             targets: vec![target],
+            link_local_to_input: true,
         };
         if !candidates.contains(&mapping) {
             candidates.push(mapping);

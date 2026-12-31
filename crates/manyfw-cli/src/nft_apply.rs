@@ -1746,6 +1746,7 @@ fn docker_nat_mapping(
                 }
                 _ => None,
             },
+            link_local_to_input: false,
         }),
         _ => None,
     }
@@ -3792,6 +3793,7 @@ fn check_forward_docker_targets_with(
                        container_port: u16,
                        targets: BTreeSet<std::net::IpAddr>| {
             manyfw_linux::DockerNatMapping {
+                link_local_to_input: false,
                 host_address: address,
                 host_port: *host_port,
                 protocol: expected_protocol,

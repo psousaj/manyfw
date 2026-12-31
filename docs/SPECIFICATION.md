@@ -533,7 +533,14 @@ publication, or a container target.
   allow's own (verified by name and ifindex) and another interface still
   reaches the publication, and the allow excludes the same interface
   (`meta iifname != <bridge>`), so `docker run -p 8080:80` is allowable in
-  both Docker modes. An allow whose source interfaces are all excluded is
+  both Docker modes. Docker's IPv6 DNAT also skips link-local sources
+  (`! -s fe80::/10`, `ip6 saddr != fe80::/10`). For `host:published` and
+  `docker:*` that one exclusion is verified: such a source is not translated,
+  reaches INPUT at the host port, and the INPUT half of the rule decides. A
+  `docker:` allow or drop has no INPUT half, so its IPv6 DNAT is verified only
+  when its source subnets exclude `fe80::/10` (`any` and a zone of interfaces
+  only do not). Any other source exclusion must be disjoint from the source
+  subnets. An allow whose source interfaces are all excluded is
   refused, and a live DNAT excluding other interfaces than the reviewed
   allow is drift (`docs/specs/nftables-by-default.md`, decision 14). A
   FORWARD drop passes no bridge: a wildcard publication stays unverified for

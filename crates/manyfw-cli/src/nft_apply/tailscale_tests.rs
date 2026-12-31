@@ -18,6 +18,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+mod docker_ipv6;
+
 const RULESET: &str = include_str!("fixtures/conflicts/tailscale-docker-ruleset.json");
 const SAVE_V4: &str = include_str!("fixtures/conflicts/tailscale-docker-iptables-save-v4.txt");
 const SAVE_V6: &str = include_str!("fixtures/conflicts/tailscale-docker-ip6tables-save-v6.txt");
@@ -239,6 +241,10 @@ struct Host {
     proxy: Option<&'static Container>,
     /// Whether every container is paused (`docker pause`).
     paused: bool,
+    /// Whether a service publishes a UDP port ([`docker_ipv6::RESOLVER`]).
+    resolver: bool,
+    /// Whether Docker runs its native nftables backend.
+    native: bool,
 }
 
 /// The host as captured.
@@ -255,6 +261,8 @@ fn as_captured() -> Host {
         foreign_bridge: None,
         proxy: None,
         paused: false,
+        resolver: false,
+        native: false,
     }
 }
 
@@ -451,15 +459,21 @@ impl Host {
     }
 
     fn running_docker(&self) -> DockerDiscoveryResult {
-        if self.ipv6 {
+        let resolver = self.resolver.then_some(&docker_ipv6::RESOLVER);
+        let added = self.proxy.into_iter().chain(resolver).collect::<Vec<_>>();
+        let mut docker = if self.ipv6 {
             docker_with(
                 &[("app", "fd00:18::2"), ("data", "fd00:19::2")],
                 self.shop,
-                self.proxy,
+                &added,
             )
         } else {
-            docker_with(&[], self.shop, self.proxy)
+            docker_with(&[], self.shop, &added)
+        };
+        if self.native {
+            docker.firewall_mode = DockerFirewallMode::NativeNftables;
         }
+        docker
     }
 
     fn fake(&self) -> Fake {
@@ -737,15 +751,11 @@ const SHOP_BRIDGE: &str = "br-2a3b4c5d6e7f";
 
 /// [`CONTAINERS`] (with [`SHOP`] when `shop`), `web` also holding `web_v6`
 /// `(network, address)`, on networks then dual-stack.
-fn docker_with(
-    web_v6: &[(&str, &str)],
-    shop: bool,
-    proxy: Option<&Container>,
-) -> DockerDiscoveryResult {
+fn docker_with(web_v6: &[(&str, &str)], shop: bool, added: &[&Container]) -> DockerDiscoveryResult {
     let containers = CONTAINERS
         .iter()
         .chain(shop.then_some(&SHOP))
-        .chain(proxy)
+        .chain(added.iter().copied())
         .enumerate()
         .map(|(index, (name, attachments, published))| {
             let addresses: Vec<ContainerAddressRecord> = attachments
@@ -773,7 +783,11 @@ fn docker_with(
                         host_port: *host_port,
                         container_port: *container_port,
                         container_addresses: addresses.clone(),
-                        protocol: "tcp".into(),
+                        protocol: if *name == docker_ipv6::RESOLVER.0 {
+                            "udp".into()
+                        } else {
+                            "tcp".into()
+                        },
                         mechanism: "unknown".into(),
                     })
                     .collect(),
@@ -1022,12 +1036,21 @@ fn without_ingress_exclusion() -> Host {
     }
 }
 
+/// Docker writes this on every IPv6 translation, in both backends (moby
+/// `iptabler/port.go` `setPerPortNAT`, `nftabler/port.go` `setPerPortDNAT`):
+/// a link-local source cannot be translated to a routable address.
+fn not_link_local() -> Value {
+    serde_json::json!({"match": {"op": "!=",
+        "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
+        "right": {"prefix": {"addr": "fe80::", "len": 10}}}})
+}
+
 /// [`as_captured`] with `app` and `data` dual-stack and Docker's IPv6
 /// translation of port 8201 to `web`'s address on `app`.
 fn dual_stack() -> Host {
     let after = "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n";
     let rule = format!(
-        "[0:0] -A DOCKER ! -i {APP_BRIDGE} -p tcp -m tcp --dport 8201 -j DNAT --to-destination [fd00:18::2]:8201\n"
+        "[0:0] -A DOCKER ! -s fe80::/10 ! -i {APP_BRIDGE} -p tcp -m tcp --dport 8201 -j DNAT --to-destination [fd00:18::2]:8201\n"
     );
     let v6 = SAVE_V6.replace(
         "[0:0] -A POSTROUTING -j ts-postrouting\n",
@@ -1037,6 +1060,7 @@ fn dual_stack() -> Host {
     let mut listing: Value = serde_json::from_str(RULESET).unwrap();
     listing["nftables"].as_array_mut().unwrap().push(serde_json::json!(
         {"rule": {"family": "ip6", "table": "nat", "chain": "DOCKER", "handle": 90, "expr": [
+            not_link_local(),
             {"match": {"op": "!=", "left": {"meta": {"key": "iifname"}}, "right": APP_BRIDGE}},
             {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8201}},
             {"xt": {"type": "target", "name": "DNAT"}}
@@ -1081,10 +1105,10 @@ fn public_proxy(recreated: bool) -> Host {
         let at = save.find(mark).unwrap() + mark.len();
         format!("{}{rules}{}", &save[..at], &save[at..])
     };
-    let translations = |target: &str| {
+    let translations = |skip: &str, target: &str| {
         [80, 443]
             .map(|port| {
-                format!("[0:0] -A DOCKER ! -i {bridge} -p tcp -m tcp --dport {port} -j DNAT --to-destination {target}:{port}\n")
+                format!("[0:0] -A DOCKER {skip}! -i {bridge} -p tcp -m tcp --dport {port} -j DNAT --to-destination {target}:{port}\n")
             })
             .concat()
     };
@@ -1096,13 +1120,13 @@ fn public_proxy(recreated: bool) -> Host {
     let v4 = after(
         &base.v4,
         "--to-destination 172.17.0.2:8203\n",
-        translations(v4_address),
+        translations("", v4_address),
     );
     let v4 = after(&v4, "--dport 8203 -j ACCEPT\n", accepts);
     let v6 = after(
         &base.v6,
         "--to-destination [fd00:18::2]:8201\n",
-        translations(&format!("[{v6_address}]")),
+        translations("! -s fe80::/10 ", &format!("[{v6_address}]")),
     );
     let mut listing = base.listing.clone().unwrap();
     let entries = listing["nftables"].as_array_mut().unwrap();
@@ -1220,14 +1244,17 @@ fn an_ipv6_publication_on_several_networks_is_the_address_its_dnat_names() {
     let host = dual_stack();
     assert_eq!(addresses(&host.docker()), ["fd00:18::2", "fd00:19::2"]);
     assert_eq!(addresses(&host.live_docker()), ["fd00:18::2"]);
-    // From the interface zone, so both families. Without the IPv6 exit-node
-    // rule: the translation takes its port away from it.
+    // From a zone with subnets in both families: a `docker:<id>` allow proves
+    // its IPv6 sources are never link-local, which Docker's translation skips.
+    // Without the IPv6 exit-node rule: the translation takes its port away
+    // from it.
     let (rules, _) = MORE_RULES
         .split_once("\n[[rules]]\nid = \"tailnet-exit6\"")
         .unwrap();
-    let text = format!("{POLICY}{rules}").replace(
+    let dual = "[zones.tailnet46]\ninterfaces = [\"tailscale0\"]\nsubnets = [\"100.64.0.0/10\", \"fd7a:115c:a1e0::/48\"]\n";
+    let text = format!("{POLICY}{rules}\n{dual}").replace(
         "source = \"zone:tailnet4\"\ndestination = \"docker:web\"",
-        "source = \"zone:tailnet\"\ndestination = \"docker:web\"",
+        "source = \"zone:tailnet46\"\ndestination = \"docker:web\"",
     );
     assert_eq!(host.refusals(&text), Vec::<String>::new());
     let (bundle, _) = host.reviewed(&text);
@@ -1273,7 +1300,7 @@ fn a_publication_on_several_networks_is_the_address_its_dnat_names() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        addresses(&docker_with(&[], false, None)),
+        addresses(&docker_with(&[], false, &[])),
         ["172.18.0.2", "172.19.0.2"]
     );
     assert_eq!(addresses(&as_captured().live_docker()), ["172.18.0.2"]);

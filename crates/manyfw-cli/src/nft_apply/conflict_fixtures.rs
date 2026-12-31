@@ -1617,6 +1617,7 @@ fn docker_dnat(
     container_port: u16,
 ) -> Vec<manyfw_core::backend::VerifiedDnat> {
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: None,
         host_port,
         protocol: manyfw_core::docker::TransportProtocol::Tcp,
@@ -2109,6 +2110,7 @@ fn v2_a_wildcard_dnat_without_its_local_destination_proof_is_not_expected() {
 #[test]
 fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: None,
         host_port: 8080,
         protocol: manyfw_core::docker::TransportProtocol::Tcp,

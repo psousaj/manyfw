@@ -148,6 +148,9 @@ fn locate_target(
         container_port: endpoint.container_port,
         source_subnets: Vec::new(),
         targets: vec![address],
+        // Only which address the translation names is asked here; each
+        // allow is then verified with its own sources.
+        link_local_to_input: true,
     };
     let publication = format!(
         "the publication of port {} to container port {} of {listed}",
@@ -276,14 +279,14 @@ pub(crate) fn enrich_docker_nat(
     backend: &mut BackendCapabilityObservation,
     captured: &CapturedFirewall,
     v2_probe: bool,
-) -> Result<ObservationSnapshot, ObserveError> {
+) -> Result<(ObservationSnapshot, Vec<String>), ObserveError> {
     let observed = snapshot.docker();
     let docker = locate_publication_targets(observed.clone(), captured);
     // `host:published` and `docker:*` name no container: every translation
     // of Docker's shape in the capture is verified, as admission does. One
     // that cannot be verified is left to the analysis, which refuses what it
     // may affect; a failure to read them is the planner's failure, as Apply's.
-    let mut published = if v2_probe && reads_published(policy) {
+    let (mut published, unverified) = if v2_probe && reads_published(policy) {
         let host = snapshot.host();
         verify_docker_dnat_candidates(
             captured,
@@ -296,9 +299,8 @@ pub(crate) fn enrich_docker_nat(
             },
         )
         .map_err(|error| ObserveError(error.to_string()))?
-        .0
     } else {
-        Vec::new()
+        Default::default()
     };
     if !docker
         .containers
@@ -307,11 +309,12 @@ pub(crate) fn enrich_docker_nat(
         .any(is_tentative)
     {
         record_verified(backend, published);
-        return Ok(if docker == observed {
+        let snapshot = if docker == observed {
             snapshot.clone()
         } else {
             ObservationSnapshot::compose(docker, snapshot.host())
-        });
+        };
+        return Ok((snapshot, unverified));
     }
     // Pass 1: the scratch plan, every tentative endpoint a NAT.
     let mut scratch = docker.clone();
@@ -427,7 +430,10 @@ pub(crate) fn enrich_docker_nat(
         verified.extend(published);
         record_verified(backend, verified);
     }
-    Ok(ObservationSnapshot::compose(enriched, snapshot.host()))
+    Ok((
+        ObservationSnapshot::compose(enriched, snapshot.host()),
+        unverified,
+    ))
 }
 
 /// Whether a rule of `policy` admits connections Docker translates without

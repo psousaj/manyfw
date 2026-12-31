@@ -276,7 +276,9 @@ fn enrich(
     host: &mut Host,
     v2: bool,
 ) -> ObservationSnapshot {
-    enrich_docker_nat(policy, snapshot, &mut host.backend, &host.captured, v2).unwrap()
+    enrich_docker_nat(policy, snapshot, &mut host.backend, &host.captured, v2)
+        .unwrap()
+        .0
 }
 
 fn plan_of(
@@ -350,6 +352,7 @@ fn a_verified_v2_allow_makes_its_endpoint_a_nat_and_locates_the_dnat() {
         // capture (`docker-forward-bundle`: the allow's mapping, with its
         // network's bridge).
         let mapping = manyfw_linux::DockerNatMapping {
+            link_local_to_input: false,
             host_address: None,
             host_port: HOST_PORT,
             protocol: TransportProtocol::Tcp,
@@ -423,6 +426,7 @@ fn a_verified_v1_drop_makes_its_endpoint_a_nat_without_located_rules() {
     );
     // The drop verifies with the evidence the producers use.
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: Some("10.0.2.15".parse().unwrap()),
         host_port: HOST_PORT,
         protocol: TransportProtocol::Tcp,

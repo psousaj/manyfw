@@ -146,6 +146,7 @@ fn verified_dnat(
     listing: &serde_json::Value,
 ) -> Vec<manyfw_core::backend::VerifiedDnat> {
     let mapping = manyfw_linux::DockerNatMapping {
+        link_local_to_input: false,
         host_address: None,
         host_port: HOST_PORT,
         protocol: TransportProtocol::Tcp,
